@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Trust Analyzer</title>
+<link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+<main class="shell">
+  <header class="head">
+    <h1>Trust Analyzer</h1>
+    <p>Paste a website. Get a read on how much it can be trusted.</p>
+  </header>
+
+  <section id="log" class="log" aria-live="polite" aria-label="Conversation"></section>
+
+  <form id="chat" class="composer">
+    <label class="sr" for="input">Website or question</label>
+    <input id="input" name="message" autocomplete="off" placeholder="example.com or 'why the score'" required />
+    <button type="submit">Scan</button>
+  </form>
+  <p class="hint">Try: <button type="button" class="chip" data-fill="wikipedia.org">wikipedia.org</button> <button type="button" class="chip" data-fill="github.com">github.com</button></p>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>
