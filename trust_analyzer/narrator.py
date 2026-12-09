@@ -104,8 +104,12 @@ class ChatSession:
         earned = sum(f.points for f in report.findings)
         available = sum(f.max_points for f in report.findings if f.status != "unavailable")
         scored = sum(f.points for f in report.findings if f.status != "unavailable")
-        lines = [f"{report.score}/100 comes from {scored:g} of {available:g} available points "
-                 f"(unavailable checks are excluded)."]
+        lines = [
+            (
+                f"{report.score}/100 comes from {scored:g} of {available:g} available points "
+                f"(unavailable checks are excluded)."
+            )
+        ]
         losses = sorted((f for f in report.findings if f.status in {"fail", "partial"}),
                         key=lambda f: -(f.max_points - f.points))[:5]
         for f in losses:

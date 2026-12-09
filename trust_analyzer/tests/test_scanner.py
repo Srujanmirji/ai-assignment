@@ -1,5 +1,6 @@
 from bs4 import BeautifulSoup
 
+from trust_analyzer.safety import FetchResult, Hop
 from trust_analyzer.scanner import (
     Finding,
     Report,
@@ -10,7 +11,6 @@ from trust_analyzer.scanner import (
     compute_score,
     grade_for,
 )
-from trust_analyzer.safety import FetchResult, Hop
 
 
 def _finding(status: str, points: float, cap: float) -> Finding:

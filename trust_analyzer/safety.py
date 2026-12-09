@@ -150,7 +150,7 @@ async def resolve_public_ips(host: str) -> list[str]:
         infos = await asyncio.wait_for(
             loop.getaddrinfo(host, None, type=socket.SOCK_STREAM), timeout=8
         )
-    except (socket.gaierror, asyncio.TimeoutError, OSError) as exc:
+    except (TimeoutError, socket.gaierror, OSError) as exc:
         raise UnsafeUrl(f"DNS lookup for {host} failed") from exc
     ips = sorted({info[4][0] for info in infos})
     if not ips:
@@ -171,7 +171,7 @@ async def pinned_dns(host: str, ips: list[str]):
         wanted = host.strip().lower()
         port_addresses = [(ip, 0) for ip in ips]
 
-        def patched(h, port, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        def patched(h, port, *args, **kwargs):
             if isinstance(h, (bytes, bytearray)):
                 h = h.decode()
             if isinstance(h, str) and h.strip().lower() == wanted:

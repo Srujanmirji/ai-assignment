@@ -18,18 +18,27 @@ site for our own outages. Every finding carries the evidence it was based on.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import ssl
 import time
-from dataclasses import dataclass, field, asdict
-from datetime import datetime, timezone
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 
 from . import reputation
 from .crawler import PageRecord, crawl_site, page_text
-from .safety import FetchResult, is_ip_literal, registrable_domain, resolve_public_ips, safe_fetch, validate_url, UnsafeUrl
+from .safety import (
+    FetchResult,
+    UnsafeUrl,
+    is_ip_literal,
+    registrable_domain,
+    resolve_public_ips,
+    safe_fetch,
+    validate_url,
+)
 
 CATEGORIES: dict[str, tuple[str, int]] = {
     "transport": ("Transport & TLS", 16),
@@ -219,7 +228,7 @@ async def tls_probe(host: str) -> dict:
         ips = await resolve_public_ips(host)
         info["ip"] = ips[0]
         ctx = ssl.create_default_context()
-        reader, writer = await asyncio.wait_for(
+        _, writer = await asyncio.wait_for(
             asyncio.open_connection(ips[0], 443, ssl=ctx, server_hostname=host), timeout=10
         )
         try:
@@ -230,20 +239,18 @@ async def tls_probe(host: str) -> dict:
             cert = sslobj.getpeercert() or {}
             issuer = dict(x[0] for x in cert.get("issuer", ()))
             info["issuer"] = issuer.get("organizationName") or issuer.get("commonName") or "unknown issuer"
-            not_after = datetime.strptime(cert["notAfter"], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
-            info["days_left"] = (not_after - datetime.now(timezone.utc)).days
+            not_after = datetime.strptime(cert["notAfter"], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=UTC)
+            info["days_left"] = (not_after - datetime.now(UTC)).days
             info["ok"] = True
         finally:
             writer.close()
-            try:
+            with contextlib.suppress(Exception):
                 await writer.wait_closed()
-            except Exception:  # noqa: BLE001
-                pass
     except UnsafeUrl as exc:
         info["error"] = str(exc)
     except (ssl.SSLError, ssl.CertificateError) as exc:
         info["error"] = f"certificate rejected: {exc.__class__.__name__}: {exc}"
-    except (asyncio.TimeoutError, OSError) as exc:
+    except (TimeoutError, OSError) as exc:
         info["error"] = f"no TLS handshake possible: {exc.__class__.__name__}"
     return info
 
@@ -325,8 +332,7 @@ def _url_hygiene(url: str, domain: str) -> tuple[float, list[str]]:
             continue
         if any(
             label == brand
-            or label.startswith(brand + "-")
-            or label.startswith(brand + "_")
+            or label.startswith((brand + "-", brand + "_"))
             or label.endswith("-" + brand)
             for label in labels
         ):
@@ -622,7 +628,7 @@ async def scan(raw_url: str) -> Report:
         pages=[p.as_dict() for p in pages],
         meta={**meta, "home": {"status": home.status, "error": home.error,
                                "resolved_ip": home.resolved_ip, "content_type": home.content_type}},
-        scanned_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        scanned_at=datetime.now(UTC).isoformat(timespec="seconds"),
         duration_ms=int((time.perf_counter() - started) * 1000),
     )
 

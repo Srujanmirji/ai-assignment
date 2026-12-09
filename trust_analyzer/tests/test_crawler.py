@@ -1,6 +1,5 @@
 from trust_analyzer.crawler import discover_links, page_text
 
-
 HTML = """
 <html><head><title>Acme — Home</title><script>var x=1</script></head>
 <body>

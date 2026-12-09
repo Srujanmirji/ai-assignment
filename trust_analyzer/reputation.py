@@ -14,7 +14,7 @@ import asyncio
 import json
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import dns.asyncresolver
 import dns.exception
@@ -95,11 +95,11 @@ async def domain_age(domain: str) -> ReputationResult:
         return ReputationResult(False, "Domain age unavailable", f"No registration event in the RDAP record for {domain}")
 
     try:
-        created = datetime.fromisoformat(registered.replace("Z", "+00:00"))
+        created = datetime.fromisoformat(registered)
     except ValueError:
         return ReputationResult(False, "Domain age unavailable", f"Unreadable registration date {registered!r}")
 
-    age_days = max(0, (datetime.now(timezone.utc) - created).days)
+    age_days = max(0, (datetime.now(UTC) - created).days)
     registrar = ""
     for entity in payload.get("entities", []):
         if "registrar" in entity.get("roles", []):

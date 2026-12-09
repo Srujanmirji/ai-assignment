@@ -12,8 +12,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .narrator import ChatSession
-from .scanner import scan
 from .safety import UnsafeUrl
+from .scanner import scan
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -94,7 +94,7 @@ async def chat(body: ChatIn) -> ChatOut:
         return ChatOut(reply=f"{_error_text(exc)}. Send a public domain like `example.com`.", intent="blocked")
     except (httpx.HTTPError, OSError) as exc:
         return ChatOut(reply=f"Could not reach that site ({_error_text(exc)}). Check the address and try again.", intent="error")
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise HTTPException(status_code=500, detail=_error_text(exc)) from exc
 
     return ChatOut(reply=session.format_scan(report), report=report.as_dict())
