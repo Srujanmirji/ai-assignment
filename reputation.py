@@ -20,7 +20,7 @@ import dns.asyncresolver
 import dns.exception
 import dns.resolver
 
-from .safety import FetchResult, registrable_domain, safe_fetch
+from safety import FetchResult, registrable_domain, safe_fetch
 
 CLOUDFLARE_FAMILIES = "1.1.1.2"
 QUAD9 = "9.9.9.9"

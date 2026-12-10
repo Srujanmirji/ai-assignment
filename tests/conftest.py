@@ -1,6 +1,6 @@
 import pytest
 
-from trust_analyzer.scanner import Finding, Report, compute_score, grade_for
+from scanner import Finding, Report, compute_score, grade_for
 
 
 @pytest.fixture

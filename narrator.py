@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .scanner import IMPERSONATION_FINDINGS, Report
+from scanner import IMPERSONATION_FINDINGS, Report
 
 STATUS_GLYPH = {"pass": "PASS", "partial": "PARTIAL", "fail": "FAIL", "unavailable": "N/A"}
 
