@@ -53,3 +53,15 @@ def report(findings: list[Finding]) -> Report:
         scanned_at="2026-12-10T10:00:00+00:00",
         duration_ms=1800,
     )
+
+
+@pytest.fixture(autouse=True)
+def no_real_analyst(monkeypatch):
+    """Keep every test offline: the app's analyst never calls Groq unless a test swaps in a stub."""
+    import app
+
+    class Off:
+        async def answer(self, report, question, history):
+            return None
+
+    monkeypatch.setattr(app, "analyst", Off(), raising=False)

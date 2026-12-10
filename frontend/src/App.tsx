@@ -1,278 +1,252 @@
-import { useCallback, useState } from "react";
-import { scanUrl, sendChat } from "./api";
+import { Component, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import { ArrowRight, Download, RotateCw, Shield, ShieldCheck } from "lucide-react";
+import { resetChat, scanUrl, sendChat } from "./api";
 import { ChatRail, type Message } from "./components/ChatRail";
-import { ScoreDial, CategoryList, STATUS_COLOR } from "./components/ScoreDial";
-import { FindingsPanel } from "./components/FindingsPanel";
-import { FactsPanel, PagesPanel, RedirectPanel, ReputationPanel } from "./components/EvidencePanels";
-import type { Report } from "./types";
+import { EvidenceExplorer, type EvidenceTab } from "./components/FindingsPanel";
+import { ApiDocumentation, Learn, Settings } from "./components/Information";
+import { Capabilities, ScanForm } from "./components/ScanForm";
+import { RecentScans, ScanLibrary } from "./components/ScanLibrary";
+import { CategoryList, ScoreCard } from "./components/ScoreDial";
+import { currentPage, Shell, type Page } from "./components/Shell";
+import { Terrain } from "./components/Terrain";
+import { exportReport, friendlyError, HISTORY_KEY, MOTION_KEY, motionPreference, newSession, readScans, retainScans, scanTarget, writeScans, type SavedScan } from "./reports";
 
-const VERDICT: Record<string, string> = {
-  A: "Strong, independently verifiable signals.",
-  B: "Solid overall, with gaps worth knowing.",
-  C: "Mixed signals. Confirm the operator before sharing sensitive data.",
-  D: "Weak signals. Avoid credentials and payment details.",
-  F: "Little could be verified. Treat it as unsafe until confirmed.",
-};
+const Globe = lazy(() => import("./components/Globe"));
 
-const CHECKS = [
-  ["Transport & TLS", 16, "HTTPS, certificate chain, TLS version"],
-  ["Policies & contact", 20, "Privacy, terms, about and contact pages"],
-  ["Reputation", 18, "RDAP age, Cloudflare, Quad9, Spamhaus, SURBL"],
-  ["Redirects & URL", 16, "Chain depth, cross-domain hops, brand bait"],
-  ["Security headers", 12, "HSTS, CSP, nosniff, referrer, frame options"],
-  ["Identity", 10, "Title, description, org markup, email domain"],
-  ["Trackers", 8, "Third-party analytics and ad vendors"],
-] as const;
-
-const HELLO: Message = {
-  id: "hello",
-  role: "bot",
-  text:
-    "I scan a site and explain what its trust signals actually prove.\n" +
-    "Send a domain, then ask `why the score`, `what are the issues`, `check the reputation`, `show the redirects` or `is it safe to use?`\n" +
-    "Every answer cites the evidence the check was based on.",
-  intent: "intro",
-};
-
-let counter = 0;
-const nextId = () => `m${++counter}`;
-
-function summary(report: Report): string {
-  const failed = report.findings.filter((f) => f.status === "fail").length;
-  const unavailable = report.findings.filter((f) => f.status === "unavailable").length;
-  return (
-    `Scanned ${report.final_url} — ${report.score}/100 (grade ${report.grade}, ${report.confidence} confidence).\n` +
-    `${report.verified_count}/${report.evidence_count} checks produced a verified result` +
-    (failed ? `; ${failed} failed` : "; nothing failed") +
-    (unavailable ? `; ${unavailable} could not run` : "") +
-    ".\nAsk `why this score` for the arithmetic behind it."
-  );
+/** The globe is decoration: if its chunk fails to load, drop it instead of blanking the app. */
+class Optional extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() { return this.state.failed ? null : this.props.children; }
 }
 
 export default function App() {
-  const [report, setReport] = useState<Report | null>(null);
-  const [input, setInput] = useState("");
+  const [page, setPage] = useState(currentPage);
+  const [scans, setScans] = useState(readScans);
+  const [active, setActive] = useState<SavedScan | null>(null);
+  const [value, setValue] = useState("");
   const [error, setError] = useState("");
+  const [storageError, setStorageError] = useState("");
   const [loading, setLoading] = useState(false);
-  const [active, setActive] = useState<string | null>(null);
-  const [messages, setMessages] = useState<Message[]>([HELLO]);
   const [chatBusy, setChatBusy] = useState(false);
-  const [sessionId] = useState(() => `s-${crypto.randomUUID()}`);
+  const [animated, setAnimated] = useState(motionPreference);
+  const [tab, setTab] = useState<EvidenceTab>("Overview");
+  const [category, setCategory] = useState("");
+  const [drilldown, setDrilldown] = useState(0);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [ambientSession] = useState(newSession);
+  const assistant = useRef<HTMLDialogElement>(null);
+  const evidenceFocus = useRef(false);
+  const resultFocus = useRef(false);
+  const operation = useRef(false);
+  const scanAbort = useRef<AbortController | null>(null);
+  const scanList = useRef(scans);
+  const busy = loading || chatBusy;
+  const report = active?.report ?? null;
 
-  const runScan = useCallback(
-    async (raw: string) => {
-      const target = raw.trim();
-      if (!target || loading) return;
-      setLoading(true);
-      setError("");
-      try {
-        const data = await scanUrl(target, sessionId);
-        setReport(data);
-        setActive(null);
-        setMessages((prev) => [...prev, { id: nextId(), role: "bot", text: summary(data) }]);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : "Scan failed";
-        setError(message);
-        setMessages((prev) => [...prev, { id: nextId(), role: "bot", text: message, intent: "error" }]);
-      } finally {
-        setLoading(false);
+  useEffect(() => {
+    function onHash() { setPage(currentPage()); }
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  useEffect(() => {
+    function pruneHistory() {
+      if (document.hidden) return;
+      const retained = retainScans(scanList.current);
+      if (retained.length === scanList.current.length) return;
+      scanList.current = retained;
+      setScans(retained);
+      writeScans(retained);
+    }
+    function refreshHistory(event: StorageEvent) {
+      if (event.key !== HISTORY_KEY && event.key !== null) return;
+      const current = readScans();
+      scanList.current = current;
+      setScans(current);
+    }
+    document.addEventListener("visibilitychange", pruneHistory);
+    window.addEventListener("storage", refreshHistory);
+    return () => {
+      document.removeEventListener("visibilitychange", pruneHistory);
+      window.removeEventListener("storage", refreshHistory);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (page !== "analyze" || !active) return;
+    if (evidenceFocus.current) {
+      evidenceFocus.current = false;
+      document.querySelector<HTMLElement>("#explorer [aria-selected=true]")?.focus();
+    } else if (resultFocus.current && !assistant.current?.open) {
+      resultFocus.current = false;
+      document.getElementById("scan-result-heading")?.focus();
+    }
+  }, [page, active, category, tab]);
+
+  function navigate(next: Page) {
+    if (currentPage() !== next) window.location.hash = next;
+    setPage(next);
+    if (page !== next) window.scrollTo(0, 0);
+  }
+
+  function openScan(scan: SavedScan) {
+    resultFocus.current = !assistant.current?.open;
+    if (active?.session !== scan.session) setMessages([]);
+    setActive(scan);
+    setTab("Overview");
+    setCategory("");
+    setValue(scan.report.url);
+    setError("");
+    navigate("analyze");
+  }
+
+  function remember(scan: SavedScan) {
+    const next = retainScans([scan, ...scanList.current]);
+    scanList.current = next;
+    setScans(next);
+    setStorageError(writeScans(next) ? "" : "Browser storage is unavailable. This scan will be available until you leave the page.");
+    openScan(scan);
+  }
+
+  async function runScan(raw: string) {
+    if (operation.current) return;
+    let target: string;
+    try { target = scanTarget(raw); }
+    catch (cause) { setError((cause as Error).message); return; }
+    const session = newSession();
+    const controller = new AbortController();
+    scanAbort.current = controller;
+    operation.current = true;
+    setValue(target);
+    setError("");
+    setLoading(true);
+    navigate("analyze");
+    try {
+      const data = await scanUrl(target, session, controller.signal);
+      remember({ session, report: data });
+    } catch (cause) {
+      if (controller.signal.aborted) setError("Scan cancelled.");
+      else setError(cause instanceof Error ? friendlyError(cause.message, target) : "Analysis failed. Try again.");
+    } finally {
+      scanAbort.current = null;
+      operation.current = false;
+      setLoading(false);
+    }
+  }
+
+  async function ask(text: string) {
+    if (operation.current) return;
+    operation.current = true;
+    setChatBusy(true);
+    const question: Message = { id: newSession(), role: "user", text };
+    const next = newSession();
+    setMessages((previous) => [...previous, question]);
+    try {
+      const answer = await sendChat(active?.session ?? ambientSession, text, next, report?.scanned_at);
+      const message: Message = { id: newSession(), role: "bot", text: answer.reply, intent: answer.intent, source: answer.source };
+      if (answer.report) {
+        remember({ session: next, report: answer.report });
+        setMessages([question, message]);
+      } else {
+        setMessages((previous) => [...previous, message]);
       }
-    },
-    [loading, sessionId],
-  );
+    } catch (cause) {
+      setMessages((previous) => [...previous, { id: newSession(), role: "bot", intent: "error",
+        text: cause instanceof Error ? cause.message : "The assistant could not answer. Try again." }]);
+    } finally {
+      operation.current = false;
+      setChatBusy(false);
+    }
+  }
 
-  const onSend = useCallback(
-    async (text: string) => {
-      setMessages((prev) => [...prev, { id: nextId(), role: "user", text }]);
-      setChatBusy(true);
-      try {
-        const res = await sendChat(sessionId, text);
-        if (res.report) setReport(res.report);
-        setMessages((prev) => [...prev, { id: nextId(), role: "bot", text: res.reply, intent: res.intent }]);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : "The analyst could not answer";
-        setMessages((prev) => [...prev, { id: nextId(), role: "bot", text: message, intent: "error" }]);
-      } finally {
-        setChatBusy(false);
-      }
-    },
-    [sessionId],
-  );
+  async function clearChat() {
+    if (operation.current) return;
+    operation.current = true;
+    setChatBusy(true);
+    try {
+      await resetChat(active?.session ?? ambientSession);
+      setMessages([]);
+    } catch {
+      setMessages((previous) => [...previous, { id: newSession(), role: "bot", intent: "error", text: "The conversation could not be cleared. Try again." }]);
+    } finally {
+      operation.current = false;
+      setChatBusy(false);
+    }
+  }
 
-  return (
-    <div className="app">
-      <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.4">
-              <path d="M10 2.2 3.6 4.6v5.1c0 3.5 2.6 6.4 6.4 7.5 3.8-1.1 6.4-4 6.4-7.5V4.6Z" />
-              <path d="M7.4 9.9 9.3 12l3.4-4" />
-            </svg>
-          </span>
-          <span className="brand-name">Trust Analyzer</span>
-        </div>
-        <span className="topbar-note">keyless · evidence first</span>
-      </header>
+  function showEvidence(nextTab: EvidenceTab, nextCategory = "") {
+    assistant.current?.close();
+    navigate("analyze");
+    setCategory(nextCategory);
+    setTab(nextTab);
+    setDrilldown((version) => version + 1);
+    evidenceFocus.current = true;
+    requestAnimationFrame(() => {
+      if (!evidenceFocus.current) return;
+      evidenceFocus.current = false;
+      document.querySelector<HTMLElement>("#explorer [aria-selected=true]")?.focus();
+    });
+  }
 
-      <div className="workspace">
-        <main className="main-col">
-          {!report && (
-            <section className="hero">
-              <p className="kicker">Website trust analysis</p>
-              <h1>Read a site&rsquo;s signals before you trust it.</h1>
-              <p className="hero-copy">
-                One request, one TLS handshake, up to six internal pages and five keyless reputation
-                sources. Every verdict shows the evidence it was based on, and checks that could not
-                run are excluded from the score rather than held against the site.
-              </p>
-              <ScanForm value={input} setValue={setInput} onSubmit={runScan} loading={loading} error={error} />
-              <ul className="checks">
-                {CHECKS.map(([label, cap, detail]) => (
-                  <li key={label}>
-                    <span className="check-cap">{cap}</span>
-                    <div>
-                      <p className="check-label">{label}</p>
-                      <p className="check-detail">{detail}</p>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-              <p className="hero-foot">No API keys, no accounts. Scoring is deterministic and reproducible.</p>
+  function selectMotion(enabled: boolean) {
+    setAnimated(enabled);
+    try { localStorage.setItem(MOTION_KEY, enabled ? "on" : "off"); return true; }
+    catch { return false; }
+  }
+
+  function clearHistory() {
+    if (!writeScans([])) return false;
+    scanList.current = [];
+    setScans([]);
+    setStorageError("");
+    return true;
+  }
+
+  return <div data-motion={animated ? "on" : "off"}>
+    <Shell page={page} openAssistant={() => assistant.current?.showModal()}>
+      {page === "analyze" && <div className="analysis">
+        <Terrain/>
+        <section className={report ? "hero hero-compact" : "hero"} aria-labelledby="hero-title">
+          <div className="hero-content">
+            {report ? <h1 id="hero-title">Check another website</h1> : <>
+              <h1 id="hero-title">Analyze any website.<span>Understand its risks.</span></h1>
+              <p>Inspect security, privacy, and reputation signals. See the evidence behind every result.</p>
+              <Capabilities/>
+            </>}
+            <ScanForm value={value} setValue={(next) => { setValue(next); setError(""); }} onSubmit={() => void runScan(value)}
+              onCancel={() => scanAbort.current?.abort()} loading={loading} disabled={chatBusy} error={error}/>
+          </div>
+          {!report && <Optional><Suspense fallback={<div className="globe globe-loading" aria-hidden="true"/>}><Globe motion={animated}/></Suspense></Optional>}
+        </section>
+        {storageError && <p className="notice" role="status">{storageError}</p>}
+        {report && active ? <div className="results" key={active.session}>
+          <div className="section-head"><h2 id="scan-result-heading" tabIndex={-1}><ShieldCheck size={22} aria-hidden="true"/>Scan results</h2>
+            <div className="section-actions">
+              <button type="button" className="button outline" disabled={busy} onClick={() => void runScan(report.url)}><RotateCw size={17} aria-hidden="true"/>Rescan</button>
+              <button type="button" className="button outline" onClick={() => exportReport(report)}><Download size={17} aria-hidden="true"/>Download report</button>
+            </div></div>
+          <div className="result-lead">
+            <ScoreCard report={report} session={active.session} animated={animated}/>
+            <section className="assistant-card" aria-labelledby="report-assistant-title">
+              <h3 id="report-assistant-title"><Shield size={18} aria-hidden="true"/> Security Assistant</h3>
+              <p>Ask a follow-up about {report.domain}, such as whether it's safe to sign in or pay here.</p>
+              <button className="text-link" type="button" onClick={() => assistant.current?.showModal()} aria-haspopup="dialog">
+                Open assistant <ArrowRight size={16} aria-hidden="true"/>
+              </button>
             </section>
-          )}
-
-          {report && (
-            <>
-              <form
-                className="scanbar"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  runScan(input);
-                }}
-              >
-                <label className="sr-only" htmlFor="scan-input">
-                  Website to scan
-                </label>
-                <input
-                  id="scan-input"
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  placeholder={report.domain}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-                <button type="submit" className="btn primary" disabled={loading || !input.trim()}>
-                  {loading ? "Scanning" : "Scan"}
-                </button>
-              </form>
-
-              {loading && <div className="progress" role="status" aria-label="Scanning" />}
-              {error && <p className="error">{error}</p>}
-
-              <section className="panel score-card" aria-labelledby="score-title">
-                <ScoreDial report={report} active={active} onActive={setActive} />
-                <div className="score-side">
-                  <p className="kicker">{report.host}</p>
-                  <h2 id="score-title" className="verdict">{VERDICT[report.grade]}</h2>
-                  <p className="score-url">
-                    <code>{report.final_url}</code>
-                  </p>
-                  {report.caps.length > 0 && (
-                    <p className="score-cap">
-                      Score capped at {report.caps[0].limit}. {report.caps[0].reason}
-                    </p>
-                  )}
-                  <div className="score-stats">
-                    <div>
-                      <span className="stat-key">Confidence</span>
-                      <span className="stat-val">{report.confidence}</span>
-                    </div>
-                    <div>
-                      <span className="stat-key">Verified</span>
-                      <span className="stat-val">
-                        {report.verified_count}/{report.evidence_count}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="stat-key">Unavailable</span>
-                      <span className="stat-val">{report.evidence_count - report.verified_count}</span>
-                    </div>
-                  </div>
-                  <CategoryList report={report} active={active} onActive={setActive} />
-                  <p className="score-note">
-                    Points are normalised over the checks that ran. Select a category to filter the
-                    ledger.
-                  </p>
-                </div>
-              </section>
-
-              <FindingsPanel
-                report={report}
-                activeCategory={active}
-                onClearCategory={() => setActive(null)}
-              />
-
-              <div className="grid-2">
-                <RedirectPanel report={report} />
-                <PagesPanel report={report} />
-                <ReputationPanel report={report} />
-                <FactsPanel report={report} />
-              </div>
-
-              <p className="legend">
-                {(["pass", "partial", "fail", "unavailable"] as const).map((s) => (
-                  <span key={s}>
-                    <span className="legend-dot" style={{ background: STATUS_COLOR[s] }} />
-                    {{ pass: "Verified", partial: "Partial", fail: "Failed", unavailable: "Unavailable" }[s]}
-                  </span>
-                ))}
-              </p>
-            </>
-          )}
-        </main>
-
-        <aside className="chat-col">
-          <ChatRail messages={messages} busy={chatBusy} report={report} onSend={onSend} />
-        </aside>
-      </div>
-    </div>
-  );
-}
-
-interface FormProps {
-  value: string;
-  setValue: (v: string) => void;
-  onSubmit: (v: string) => void;
-  loading: boolean;
-  error: string;
-}
-
-function ScanForm({ value, setValue, onSubmit, loading, error }: FormProps) {
-  return (
-    <form
-      className="scanbar hero-form"
-      onSubmit={(e) => {
-        e.preventDefault();
-        onSubmit(value);
-      }}
-    >
-      <label className="sr-only" htmlFor="url">
-        Website to scan
-      </label>
-      <input
-        id="url"
-        value={value}
-        onChange={(e) => setValue(e.target.value)}
-        placeholder="example.com"
-        autoComplete="off"
-        spellCheck={false}
-        autoFocus
-      />
-      <button type="submit" className="btn primary" disabled={loading || !value.trim()}>
-        {loading ? "Scanning" : "Analyze"}
-      </button>
-      {error && <p className="error">{error}</p>}
-      {loading && <div className="progress" role="status" aria-label="Scanning" />}
-    </form>
-  );
+          </div>
+          <CategoryList report={report} active={category} onActive={(id) => showEvidence("Findings", category === id ? "" : id)}/>
+          <EvidenceExplorer report={report} tab={tab} onTab={setTab} category={category} onCategory={setCategory} drilldown={drilldown}/>
+        </div> : null}
+        <RecentScans scans={scans} open={openScan} busy={busy}/>
+      </div>}
+      {page === "history" && <ScanLibrary scans={scans} busy={busy} open={openScan} rescan={(scan) => void runScan(scan.report.url)}/>}
+      {page === "learn" && <Learn/>}
+      {page === "api" && <ApiDocumentation/>}
+      {page === "settings" && <Settings animated={animated} setAnimated={selectMotion} scanCount={scans.length} clear={clearHistory}/>}
+    </Shell>
+    <ChatRail dialogRef={assistant} messages={messages} busy={busy} report={report} onSend={(text) => void ask(text)}
+      onClear={() => void clearChat()} onEvidence={showEvidence}/>
+  </div>;
 }

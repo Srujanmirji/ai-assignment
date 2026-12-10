@@ -6,9 +6,17 @@
     <meta name="color-scheme" content="dark" />
     <meta name="description" content="Evidence-based trust analysis for any website: transport, headers, policies, reputation and redirects." />
     <title>Trust Analyzer</title>
+    <link rel="icon" href="/src/brand.svg" type="image/svg+xml" />
   </head>
   <body>
     <div id="root"></div>
+    <noscript>
+      <main>
+        <h1>Trust Analyzer</h1>
+        <p>Enable JavaScript to scan a website and inspect its evidence.</p>
+        <p><a href="/openapi.json">Read the OpenAPI schema</a></p>
+      </main>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

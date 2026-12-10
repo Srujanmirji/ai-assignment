@@ -1,122 +1,106 @@
-import type { Category, CheckStatus, Report } from "../types";
+import { useEffect, useState } from "react";
+import { Fingerprint, Globe2, Layers3, Link2, LockKeyhole, NotebookText, ShieldCheck, UserRound } from "lucide-react";
+import { categoryTone, findingTone, relativeTime, risk, scanDate, TONE_LABEL, verdict, type Tone } from "../reports";
+import type { Report } from "../types";
 
-const SIZE = 268;
-const C = SIZE / 2;
-const R = 106;
-const START = -225;
-const SWEEP = 270;
-
-export const STATUS_COLOR: Record<CheckStatus, string> = {
-  pass: "var(--ok)",
-  partial: "var(--warn)",
-  fail: "var(--bad)",
-  unavailable: "var(--na)",
+const categoryIcons = {
+  transport: LockKeyhole, headers: ShieldCheck, content: NotebookText, identity: UserRound,
+  privacy: Layers3, reputation: Fingerprint, redirects: Link2,
 };
 
-export const STATUS_LABEL: Record<CheckStatus, string> = {
-  pass: "Verified",
-  partial: "Partial",
-  fail: "Failed",
-  unavailable: "Unavailable",
-};
+const labels: Record<string, string> = { headers: "Security Headers", content: "Policies & Contact" };
+const scorePath = "M 38 111 A 51 51 0 1 1 112 111";
 
-function polar(angle: number, r: number) {
-  const rad = (angle * Math.PI) / 180;
-  return { x: C + r * Math.cos(rad), y: C + r * Math.sin(rad) };
+export function SiteIcon({ report, session }: { report: Report; session: string }) {
+  const [failed, setFailed] = useState(false);
+  const icon = report.reachable ? `/api/favicon/${encodeURIComponent(session)}` : undefined;
+  return <span className="site-icon" aria-hidden="true">
+    {icon && !failed ? <img src={icon} width="24" height="24" alt="" referrerPolicy="no-referrer" onError={() => setFailed(true)}/> : <Globe2 size={22}/>}
+  </span>;
 }
 
-function arc(from: number, to: number, r: number) {
-  const a = polar(from, r);
-  const b = polar(to, r);
-  return `M ${a.x.toFixed(2)} ${a.y.toFixed(2)} A ${r} ${r} 0 ${to - from > 180 ? 1 : 0} 1 ${b.x.toFixed(2)} ${b.y.toFixed(2)}`;
+function ScoreDial({ report, animated }: { report: Report; animated: boolean }) {
+  const motionQuery = "(prefers-reduced-motion: reduce)";
+  const [reduced, setReduced] = useState(() => matchMedia(motionQuery).matches);
+  useEffect(() => {
+    const preference = matchMedia(motionQuery);
+    function update() { setReduced(preference.matches); }
+    preference.addEventListener("change", update);
+    return () => preference.removeEventListener("change", update);
+  }, []);
+  const showMotion = animated && !reduced;
+  const [display, setDisplay] = useState(showMotion ? 0 : report.score);
+  useEffect(() => {
+    if (!showMotion || report.score === 0) return;
+    let started: number | undefined;
+    function count(now: number) {
+      started ??= now;
+      const progress = Math.min((now - started) / 720, 1);
+      setDisplay(Math.round(report.score * (1 - (1 - progress) ** 3)));
+      if (progress < 1) frame = requestAnimationFrame(count);
+    }
+    let frame = requestAnimationFrame(count);
+    return () => cancelAnimationFrame(frame);
+  }, [report.score, showMotion]);
+  const assessment = risk(report);
+  return <div className={`score-dial status-${assessment.tone}`} role="img"
+    aria-label={`Trust score ${report.score} out of 100, grade ${report.grade}, ${assessment.label.toLowerCase()}`}>
+    <svg viewBox="0 0 150 134" aria-hidden="true">
+      <path d={scorePath} className="dial-track"/>
+      {report.score > 0 && <path d={scorePath} className="dial-fill"
+        pathLength={100} strokeDasharray={`${report.score} 101`}/>}
+    </svg>
+    <div className="dial-center" aria-hidden="true"><strong>{showMotion ? display : report.score}</strong><span>/ 100</span></div>
+  </div>;
 }
 
-interface Props {
-  report: Report;
-  active: string | null;
-  onActive: (id: string | null) => void;
-}
-
-export function ScoreDial({ report, active, onActive }: Props) {
-  const total = report.categories.reduce((sum, c) => sum + c.cap, 0) || 1;
-  let cursor = START;
-  const segments = report.categories.map((cat: Category) => {
-    const span = (cat.cap / total) * SWEEP;
-    const from = cursor + 0.9;
-    const to = cursor + span - 0.9;
-    cursor += span;
-    const fraction = cat.available > 0 ? Math.min(1, cat.earned / cat.available) : 0;
-    return { cat, from, to: Math.max(to, from + 1), fillTo: from + (to - from) * fraction };
-  });
-
-  return (
-    <div className="dial-wrap">
-      <svg
-        className="dial"
-        viewBox={`0 0 ${SIZE} ${SIZE}`}
-        role="img"
-        aria-label={`Trust score ${report.score} out of 100, grade ${report.grade}`}
-      >
-        <circle cx={C} cy={C} r={R - 16} className="dial-well" />
-        {segments.map(({ cat, from, to, fillTo }) => (
-          <g key={cat.id}>
-            <path d={arc(from, to, R)} className="dial-track" />
-            <path
-              d={arc(from, Math.max(fillTo, from + 1), R)}
-              style={{ stroke: STATUS_COLOR[cat.status] }}
-              className={`dial-fill ${active && active !== cat.id ? "is-dim" : ""}`}
-            />
-            <path
-              d={arc(from, to, R)}
-              className={`dial-hit ${active === cat.id ? "is-active" : ""}`}
-              onClick={() => onActive(active === cat.id ? null : cat.id)}
-            >
-              <title>{`${cat.label}: ${cat.earned} of ${cat.available} points`}</title>
-            </path>
-          </g>
-        ))}
-      </svg>
-      <div className="dial-center">
-        <div className="dial-score">{report.score}</div>
-        <div className="dial-scale">/ 100</div>
-        <div className={`grade grade-${report.grade}`}>Grade {report.grade}</div>
+export function ScoreCard({ report, session, animated }: { report: Report; session: string; animated: boolean }) {
+  const assessment = risk(report);
+  const counts: Record<Tone, number> = { fail: 0, partial: 0, minor: 0, unavailable: 0, pass: 0 };
+  report.findings.forEach((finding) => { counts[findingTone(report, finding)] += 1; });
+  return <section className={`panel score-card status-${assessment.tone}`} aria-labelledby="score-title">
+    <div className="score-main">
+      <ScoreDial report={report} animated={animated}/>
+      <div className="score-identity">
+        <div className="site-title"><SiteIcon report={report} session={session}/><div><p className="small">Trust score</p><h2 id="score-title">{report.domain}</h2></div></div>
+        <div className="score-verdict"><span className={`tag tag-${assessment.tone}`}>Grade {report.grade}</span><strong>{assessment.label}</strong></div>
       </div>
     </div>
-  );
+    <p className="score-advice">{verdict(report)}</p>
+    <p className="small score-note">Based on the checks that ran. A score cannot guarantee safety. <a className="inline-link" href="#learn">How scoring works</a></p>
+    <div className="score-details">
+      <dl className="score-stats">
+        <div><dt>How sure we are</dt><dd>{report.confidence}</dd></div>
+        <div><dt>Checks completed</dt><dd>{report.verified_count} of {report.evidence_count}</dd></div>
+        <div><dt>Scan time</dt><dd>{(report.duration_ms / 1000).toFixed(1)} s</dd></div>
+        <div><dt>Scanned</dt><dd><time dateTime={report.scanned_at} title={scanDate(report)}>{relativeTime(report.scanned_at)}</time></dd></div>
+      </dl>
+      <ul className="score-counts" aria-label="Check outcomes">{(Object.keys(counts) as Tone[]).filter((tone) => counts[tone] || tone === "pass").map((tone) =>
+        <li key={tone} className={`status-${tone}`}><span className="status-dot"/><strong>{counts[tone]}</strong> {TONE_LABEL[tone]}</li>)}</ul>
+    </div>
+  </section>;
 }
 
-export function CategoryList({
-  report,
-  active,
-  onActive,
-}: Props) {
-  return (
-    <ul className="cats" aria-label="Score by category">
-      {report.categories.map((cat) => {
-        const pct = cat.available > 0 ? Math.round((cat.earned / cat.available) * 100) : 0;
-        return (
-          <li key={cat.id}>
-            <button
-              type="button"
-              className={`cat ${active === cat.id ? "is-active" : ""}`}
-              aria-pressed={active === cat.id}
-              onClick={() => onActive(active === cat.id ? null : cat.id)}
-            >
-              <span className="cat-name">{cat.label}</span>
-              <span className="cat-meter" aria-hidden="true">
-                <span
-                  className="cat-meter-fill"
-                  style={{ width: `${pct}%`, background: STATUS_COLOR[cat.status] }}
-                />
-              </span>
-              <span className="cat-points">
-                {cat.earned}
-                <span className="cat-cap">/{cat.available}</span>
-              </span>
-            </button>
-          </li>
-        );
+export function CategoryList({ report, active, onActive }: {
+  report: Report; active: string; onActive: (id: string) => void;
+}) {
+  return <section className="categories" aria-labelledby="category-title">
+    <h2 id="category-title">What we checked</h2>
+    <ul className="category-grid">
+      {report.categories.map((category) => {
+        const Icon = categoryIcons[category.id as keyof typeof categoryIcons] ?? ShieldCheck;
+        const tone = categoryTone(report, category.id);
+        const fraction = category.available ? Math.max(0, Math.min(1, category.earned / category.available)) : 0;
+        return <li key={category.id}>
+          <button type="button" className={`category-card status-${tone}`} aria-pressed={active === category.id}
+            aria-controls="explorer" onClick={() => onActive(category.id)}>
+            <span className="category-title"><Icon size={19} aria-hidden="true"/>{labels[category.id] ?? category.label}</span>
+            <span className="category-numbers"><strong>{category.earned}</strong><span> / {category.available}</span></span>
+            <span className="cat-meter" aria-hidden="true"><span style={{ transform: `scaleX(${fraction})` }}/></span>
+            <span className="category-status">{TONE_LABEL[tone]}</span>
+          </button>
+        </li>;
       })}
     </ul>
-  );
+  </section>;
 }

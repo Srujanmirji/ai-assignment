@@ -69,7 +69,7 @@ class PageRecord:
             "url": self.url,
             "kind": self.kind,
             "status": self.status,
-            "title": self.title,
+            "title": self.title[:240] + ("…" if len(self.title) > 240 else ""),
             "chars": len(self.text),
             "error": self.error,
             "discovered_via": self.discovered_via,

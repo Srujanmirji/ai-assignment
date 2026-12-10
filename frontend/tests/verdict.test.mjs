@@ -1,0 +1,34 @@
+import { deepEqual, equal, match } from "node:assert/strict";
+import test from "node:test";
+import { byUrgency, categoryTone, findingTone, friendlyError, groupByDomain, verdict } from "../src/reports.ts";
+
+const finding = (id, status, category = "transport") => ({ id, status, category, label: id, points: 0, max_points: 3, evidence: "", recommendation: "" });
+const report = (findings, issues = [], extra = {}) => ({ reachable: true, findings, issues, ...extra });
+
+test("a minor failure is not coloured like a serious one", () => {
+  const markup = finding("org-markup", "fail", "identity");
+  const tls = finding("tls", "fail");
+  const r = report([markup, tls], [{ id: "org-markup", severity: "low" }, { id: "tls", severity: "high" }]);
+  equal(findingTone(r, markup), "minor");
+  equal(findingTone(r, tls), "fail");
+  equal(categoryTone(r, "identity"), "minor");
+  deepEqual(byUrgency(r, [markup, finding("x", "pass"), tls]).map(({ id }) => id), ["tls", "org-markup", "x"]);
+});
+
+test("the verdict leads with the worst signal", () => {
+  equal(verdict(report([finding("blocklist-cf", "fail")])).startsWith("This domain is on a malware"), true);
+  match(verdict(report([finding("https", "pass"), finding("tls", "pass"), finding("domain-age", "pass")])), /encrypted.*address bar/);
+  match(verdict(report([finding("https", "fail"), finding("tls", "pass")])), /don't enter passwords/);
+  match(verdict(report([], [], { reachable: false })), /couldn't load/);
+});
+
+test("DNS failures read as a problem and a next step", () => {
+  match(friendlyError("DNS lookup for typo.example failed", "typo.example"), /couldn't find typo\.example\. Check the spelling/);
+  equal(friendlyError("Something else", "x.com"), "Something else");
+});
+
+test("history keeps the newest scan per domain and the one before it", () => {
+  const scan = (session, domain) => ({ session, report: { domain } });
+  const groups = groupByDomain([scan("3", "a.com"), scan("2", "b.com"), scan("1", "a.com")]);
+  deepEqual(groups.map(({ latest, previous, count }) => [latest.session, previous?.session, count]), [["3", "1", 2], ["2", undefined, 1]]);
+});

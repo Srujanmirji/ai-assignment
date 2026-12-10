@@ -105,4 +105,6 @@ export interface ChatReply {
   reply: string;
   intent: string;
   report?: Report | null;
+  /** "ai" when the Groq analyst wrote the reply, "rules" for the built-in narrator. */
+  source?: "ai" | "rules";
 }

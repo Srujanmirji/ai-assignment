@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from urllib.parse import SplitResult, urlsplit
 
-from scanner import IMPERSONATION_FINDINGS, Report
+from scanner import CATEGORIES, IMPERSONATION_FINDINGS, Finding, Report
 
 STATUS_GLYPH = {"pass": "PASS", "partial": "PARTIAL", "fail": "FAIL", "unavailable": "N/A"}
 
@@ -18,15 +19,17 @@ INTENTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("redirects", ("redirect", "redirection", "bounce", "hop")),
     ("reputation", ("reputation", "blocklist", "blacklist", "malware", "phishing", "spam", "domain age", "how old")),
     ("headers", ("header", "hsts", "csp", "content-security", "x-frame")),
+    ("transport", ("https", "tls", "ssl", "certificate", "encrypt", "encrypted", "secure connection", "padlock")),
     ("trackers", ("tracker", "tracking", "cookie", "third-party", "privacy risk")),
     ("policies", ("privacy", "terms", "policy", "policies", "legal")),
     ("contact", ("contact", "email", "phone", "address", "reach them", "who runs")),
     ("pages", ("crawl", "sub-page", "subpage", "which pages", "about page")),
     ("evidence", ("evidence", "proof", "how do you know", "based on", "source")),
     ("identity", ("title", "description", "identity", "brand", r"impersonat\w*", "whois", "owner")),
-    ("issues", ("issue", "problem", "wrong", "fix", "improve", r"recommend\w*", r"fail\w*")),
-    ("explain", ("why", "explain", "explanation", "score", "grade", "how did", "breakdown")),
-    ("verdict", ("safe", "trust", "legit", "scam", "buy", "shop", "use it", "sign up", "worried")),
+    ("issues", ("issue", "problem", "security risk", "wrong", "fix", "improve", r"recommend\w*", r"fail\w*")),
+    ("coverage", ("confidence", "coverage", "unavailable", "couldn't check", "could not check", "how many checks", "missing data")),
+    ("explain", ("explain", "explanation", "score", "grade", "how did", "breakdown", "calculated")),
+    ("verdict", ("safe", "unsafe", "trust", "trustworthy", "legit", "legitimate", "scam", "buy", "shop", "use it", "sign up", "worried")),
 )
 _INFLECTION = r"(?:s|es|d|ed|ing)?"
 _INTENT_RES = tuple(
@@ -38,7 +41,27 @@ _URL_RE = re.compile(
     r"https?://\S+|(?<![\w@.-])[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?::\d+)?(?:/\S*)?",
     re.IGNORECASE,
 )
-_SCAN_REQUEST_RE = re.compile(r"(?:please\s+)?(?:(?:re-?)?scan|check|analy[sz]e|try)?(?:\s+please)?")
+_SCAN_REQUEST_RE = re.compile(
+    r"(?:(?:please\s+)?(?:(?:can|could|would) you\s+)?(?:re-?scan|scan|check|analy[sz]e|try)"
+    r"(?:\s+(?:for me|please))?)?"
+)
+_SITE_QUESTION_RE = re.compile(
+    r"(?:is\s+(?:it|this site\s+)?\s*(?:safe|trustworthy|legit(?:imate)?|a scam)(?:\s+to\s+(?:use|buy from|shop on))?"
+    r"|can i trust|should i trust)"
+)
+_FOLLOW_UP = re.compile(
+    r"(?:why|how so|what does (?:that|this|it) mean|is (?:that|this|it) (?:bad|dangerous|a problem)"
+    r"|(?:can you )?explain (?:that|this|it)(?: more| simply| in plain english)?"
+    r"|(?:how (?:do|can) i )?fix (?:that|this|it)|(?:tell me )?more(?: about (?:that|this|it))?)"
+)
+_TYPOS = {
+    "certifcate": "certificate", "cerificate": "certificate", "confidance": "confidence",
+    "heder": "header", "heders": "headers", "haeders": "headers", "phising": "phishing",
+    "privcy": "privacy", "rediect": "redirect", "rediects": "redirects", "redirets": "redirects",
+    "repurtation": "reputation", "reputaion": "reputation", "scroe": "score",
+    "trakers": "trackers", "trustworthly": "trustworthy",
+    "unavalable": "unavailable",
+}
 _TRAILING_PUNCT = "?!.,;:)\"'"
 _EMAIL_RE = re.compile(r"\S+@\S+")
 
@@ -47,74 +70,153 @@ _EMAIL_RE = re.compile(r"\S+@\S+")
 class Reply:
     text: str
     intent: str = "chat"
+    allow_analysis: bool = False
 
 
-def _fmt(finding) -> str:
+def _fmt(finding: Finding) -> str:
     return f"{finding.label} ({STATUS_GLYPH[finding.status]}) — {finding.evidence}"
+
+
+def _address(address: str) -> SplitResult | None:
+    try:
+        return urlsplit(address if "://" in address else f"//{address}")
+    except ValueError:
+        return None
+
+
+def _confirmed_risks(report: Report) -> tuple[list[Finding], list[Finding]]:
+    failed = [finding for finding in report.findings if finding.status == "fail"]
+    return (
+        [finding for finding in failed if finding.id.startswith("blocklist-")],
+        [finding for finding in failed if finding.id in IMPERSONATION_FINDINGS],
+    )
+
+
+HISTORY_LIMIT = 12  # turns kept per session; the analyst sends only the most recent ones
 
 
 class ChatSession:
     def __init__(self) -> None:
         self.report: Report | None = None
+        self.history: list[tuple[str, str]] = []
+        self._last_topic: str | None = None
+
+    def set_report(self, report: Report) -> None:
+        """A new scan starts a new conversation about it."""
+        self.report = report
+        self.clear_history()
+
+    def clear_history(self) -> None:
+        """Keep the current report and forget conversation context."""
+        self.history.clear()
+        self._last_topic = None
+
+    def remember(self, question: str, answer: str) -> None:
+        self.history = [*self.history, (question, answer)][-HISTORY_LIMIT:]
 
     # -- entry point -------------------------------------------------------
     def handle(self, message: str) -> Reply | None:
         """Answer from the last scan, or return None when the text is a URL to scan."""
         text = (message or "").strip()
         if not text:
-            return Reply("Send a domain such as `example.com` and I will scan it.")
+            return Reply("Send a domain such as `example.com` and I will scan it.", "help")
         lower = text.lower()
 
         if lower.rstrip("?!. ") in _HELP | {""}:
             return Reply(
                 "I scan a website and explain its trust signals.\n"
                 "Send a domain to scan it, then ask: `why the score`, `issues`, `headers`, "
-                "`trackers`, `redirects`, `reputation`, `contact`, `policies`, or `is it safe?`"
+                "`trackers`, `redirects`, `reputation`, `contact`, `policies`, or `is it safe?`",
+                "help",
             )
-        url = extract_url(text)
+        addresses = list(_URL_RE.finditer(text))
+        if len(addresses) > 1:
+            return Reply("I can explain one website at a time. Send one URL to start a scan.", "help")
+        if addresses:
+            match = addresses[0]
+            url = match.group(0).rstrip(_TRAILING_PUNCT)
+            # Evaluate the words outside the address, without treating words in paths or hostnames as intents.
+            other_words = text[:match.start()] + " " + text[match.end():]
+            lower = " ".join(other_words.lower().strip(_TRAILING_PUNCT + " ").split())
+            if _SCAN_REQUEST_RE.fullmatch(lower) or (
+                _SITE_QUESTION_RE.fullmatch(lower) and not self._is_current_target(url)
+            ):
+                return None
+            if self.report is not None and not self._is_current_target(url):
+                return Reply(
+                    f"This conversation covers `{self.report.domain}`. Send the other website's URL on its own "
+                    "to start a separate scan.", "help",
+                )
         if self.report is None:
-            if url:
-                return None
             return Reply("I have not scanned anything yet. Send a domain like `example.com` and I will start.")
-
-        if url:
-            # Intent keywords inside the address ("trustpilot.com") are not a question.
-            lower = lower.replace(url.lower(), " ")
-            rest = lower.strip(_TRAILING_PUNCT + " ")
-            if _SCAN_REQUEST_RE.fullmatch(rest) or not self._is_current_site(url):
-                return None
 
         # An address is a question about contact; "legal@" or "privacy@" inside it is not a topic.
         lower = _EMAIL_RE.sub(" email ", lower)
-        intent = next((name for name, pattern in _INTENT_RES if pattern.search(lower)), None)
+        normalized = " ".join(lower.replace("’", "'").strip(_TRAILING_PUNCT + " ").split())
+        normalized = re.sub(r"\b[a-z]+\b", lambda word: _TYPOS.get(word[0], word[0]), normalized)
+        if self._last_topic and _FOLLOW_UP.fullmatch(normalized):
+            intent = self._last_topic
+        else:
+            intent = next((name for name, pattern in _INTENT_RES if pattern.search(normalized)), None)
+            if intent is None and normalized == "why":
+                intent = "explain"
         if intent is None:
             if _GREETING_RE.search(lower):
                 return Reply(
                     f"Ready. Current report: {self.report.domain} scored {self.report.score}/100. "
-                    "Ask me anything about it."
+                    "Ask about the evidence or what affected its score."
                 )
             return Reply(
                 f"I can explain the scan of {self.report.domain}. Try `why the score`, `issues`, "
                 "`redirects`, `reputation`, or `is it safe?`"
             )
-        return Reply(getattr(self, f"_answer_{intent}")(), intent)
+        self._last_topic = intent
+        return Reply(
+            getattr(self, f"_answer_{intent}")(),
+            intent,
+            allow_analysis=self.report.reachable and not any(_confirmed_risks(self.report)),
+        )
 
-    def _is_current_site(self, url: str) -> bool:
-        assert self.report is not None
-        host = re.sub(r"^https?://", "", url.lower()).split("/")[0].split(":")[0]
-        domain = self.report.domain.lower()
-        return host in {domain, self.report.host.lower()} or host.endswith("." + domain)
+    def _is_current_target(self, url: str) -> bool:
+        target = _address(url)
+        if self.report is None or target is None or not target.hostname:
+            return False
+        host = target.hostname.rstrip(".")
+        for address in (self.report.url, self.report.final_url):
+            scanned = _address(address)
+            if not scanned or not scanned.hostname or scanned.hostname.rstrip(".") != host:
+                continue
+            if not target.scheme and not target.path and not target.query and target.netloc.lower().rstrip(".") == host:
+                return True
+            scheme = target.scheme or "https"
+            scanned_scheme = scanned.scheme or "https"
+            try:
+                port = target.port or (443 if scheme == "https" else 80)
+                scanned_port = scanned.port or (443 if scanned_scheme == "https" else 80)
+            except ValueError:
+                return False
+            if (
+                scheme == scanned_scheme and port == scanned_port
+                and (target.path or "/") == (scanned.path or "/")
+                and target.query == scanned.query
+            ):
+                return True
+        return False
 
     # -- formatting --------------------------------------------------------
     def format_scan(self, report: Report) -> str:
-        self.report = report
-        headline = {
-            "A": "Strong trust signals across the board.",
-            "B": "Solid, with a few gaps worth knowing about.",
-            "C": "Mixed signals. Verify who is behind it before sharing anything sensitive.",
-            "D": "Weak trust signals. Treat with caution.",
-            "F": "Little to no verifiable trust. Be cautious.",
-        }[report.grade]
+        self.set_report(report)
+        listed, imitating = _confirmed_risks(report)
+        if listed:
+            headline = "A reputation source flagged this site. Avoid entering credentials or payment details."
+        elif imitating:
+            headline = "The scan found signs of brand imitation. Avoid entering credentials."
+        elif not report.reachable:
+            headline = "The scan could not verify that the site was reachable."
+        elif report.confidence == "low":
+            headline = "Too few checks returned evidence for a confident assessment."
+        else:
+            headline = "The score summarizes the checks that ran. It cannot establish that the site is safe."
         unavailable = sum(1 for f in report.findings if f.status == "unavailable")
         lines = [
             f"Scan of {report.final_url} — {report.score}/100 (grade {report.grade}). {headline}",
@@ -136,46 +238,77 @@ class ChatSession:
     def _answer_explain(self) -> str:
         report = self.report
         assert report is not None
-        earned = sum(f.points for f in report.findings)
         available = sum(f.max_points for f in report.findings if f.status != "unavailable")
         scored = sum(f.points for f in report.findings if f.status != "unavailable")
         caps = report.meta.get("caps") or []
         if caps:  # lowest first: the first one is the ceiling that set the score
             raw = round(100 * scored / available) if available else 0
             lines = [
-                f"The points give {raw}/100 ({scored:g} of {available:g} available; unavailable checks are "
-                f"excluded), but the score is capped at {caps[0]['limit']}. {caps[0]['reason']}."
+                (f"The points give {raw}/100 ({scored:g} of {available:g} available; unavailable checks are "
+                 f"excluded), but the score is capped at {caps[0]['limit']}. {caps[0]['reason']}.")
             ]
         else:
             lines = [
-                f"{report.score}/100 comes from {scored:g} of {available:g} available points "
-                f"(unavailable checks are excluded)."
+                (f"{report.score}/100 comes from {scored:g} of {available:g} available points "
+                 f"(unavailable checks are excluded).")
             ]
         losses = sorted((f for f in report.findings if f.status in {"fail", "partial"}),
                         key=lambda f: -(f.max_points - f.points))[:5]
         for f in losses:
             lines.append(f"- {f.label}: {f.points:g}/{f.max_points:g} — {f.evidence}")
-        if not losses:
-            lines.append(f"Every check that could run passed ({earned:g} points).")
+        if not available:
+            lines.append("No scored checks returned evidence. The report cannot establish whether the site is safe.")
+        elif not losses:
+            lines.append(f"Every scored check that returned evidence passed ({scored:g} points).")
         return "\n".join(lines)
 
     def _answer_issues(self) -> str:
         report = self.report
         assert report is not None
         bad = [f for f in report.findings if f.status in {"fail", "partial"}]
+        unavailable = sum(f.status == "unavailable" for f in report.findings)
+        gap = f" {unavailable} check(s) could not be verified." if unavailable else ""
         if not bad:
-            return "No failed or partial checks in this scan."
+            return "No check returned a failed or partial result in this scan." + gap
         lines = [f"{len(bad)} finding(s) to look at:"]
         for f in sorted(bad, key=lambda f: -(f.max_points - f.points)):
             line = f"- {_fmt(f)}"
             if f.recommendation:
                 line += f" Fix: {f.recommendation}"
             lines.append(line)
-        return "\n".join(lines)
+        return "\n".join(lines + ([gap.strip()] if gap else []))
 
     def _answer_headers(self) -> str:
-        rows = [f for f in self.report.findings if f.category == "headers"]  # type: ignore[union-attr]
-        return "Security headers (12 of 100 points):\n" + "\n".join(f"- {_fmt(f)}" for f in rows)
+        report = self.report
+        assert report is not None
+        rows = [f for f in report.findings if f.category == "headers"]
+        heading = (
+            f"Security headers (up to {CATEGORIES['headers'][1]} points) tell browsers how to handle the page. "
+            "Missing headers weaken specific protections. The scan uses separate checks for malware and phishing."
+        )
+        return "\n".join([heading, *(f"- {_fmt(f)}" for f in rows)]) if rows else heading + " No header checks were recorded."
+
+    def _answer_transport(self) -> str:
+        report = self.report
+        assert report is not None
+        rows = [f for f in report.findings if f.category == "transport"]
+        heading = (
+            "HTTPS encrypts the connection. The certificate helps your browser verify which server it reached. "
+            "These checks cover the connection and certificate."
+        )
+        return "\n".join([heading, *(f"- {_fmt(f)}" for f in rows)]) if rows else heading + " No connection checks were recorded."
+
+    def _answer_coverage(self) -> str:
+        report = self.report
+        assert report is not None
+        gaps = [f for f in report.findings if f.status == "unavailable"]
+        lines = [
+            (f"This scan has {report.confidence} confidence. {len(report.findings) - len(gaps)} of "
+             f"{len(report.findings)} checks returned evidence."),
+            "Confidence describes evidence coverage. Unavailable checks are excluded from the score calculation.",
+        ]
+        lines += [f"- {_fmt(f)}" for f in gaps]
+        return "\n".join(lines)
 
     def _answer_trackers(self) -> str:
         report = self.report
@@ -183,13 +316,15 @@ class ChatSession:
         rows = [f for f in report.findings if f.category == "privacy"]
         vendors = report.meta.get("trackers", [])
         extra = f"\nVendors seen: {', '.join(vendors)}." if vendors else ""
-        return "\n".join(f"- {_fmt(f)}" for f in rows) + extra
+        return ("\n".join(f"- {_fmt(f)}" for f in rows) + extra) if rows else "No tracker checks were recorded in this report."
 
     def _answer_redirects(self) -> str:
         report = self.report
         assert report is not None
-        if not report.redirects:
+        if not report.redirects and report.reachable:
             chain = f"No redirects: {report.final_url} answered directly."
+        elif not report.redirects:
+            chain = "No redirect hops were recorded. The scan could not verify that the site was reachable."
         else:
             chain = " -> ".join(f"{h['url']} [{h['status']}]" for h in report.redirects) + f" -> {report.final_url}"
         rows = [f for f in report.findings if f.category == "redirects"]
@@ -219,7 +354,7 @@ class ChatSession:
         report = self.report
         assert report is not None
         if not report.pages:
-            return "No sub-page was crawled: the scan could not read the homepage HTML."
+            return "No sub-pages were crawled in this scan."
         lines = [f"Crawled {len(report.pages)} page(s) beyond the homepage:"]
         for page in report.pages:
             state = page.get("error") or f"HTTP {page.get('status')}"
@@ -230,10 +365,12 @@ class ChatSession:
     def _answer_evidence(self) -> str:
         report = self.report
         assert report is not None
-        rows = sorted(report.findings, key=lambda f: -(f.max_points - f.points))[:6]
+        priority = {"fail": 0, "partial": 1, "unavailable": 2, "pass": 3}
+        rows = sorted(report.findings, key=lambda f: (priority[f.status], -(f.max_points - f.points)))[:6]
         lines = [f"Evidence behind {report.domain}'s {report.score}/100:"]
         for f in rows:
-            lines.append(f"- {f.label} ({STATUS_GLYPH[f.status]}, {f.points:g}/{f.max_points:g}): {f.evidence}")
+            points = f", {f.points:g}/{f.max_points:g}" if f.status != "unavailable" else ""
+            lines.append(f"- {f.label} ({STATUS_GLYPH[f.status]}{points}): {f.evidence}")
         return "\n".join(lines)
 
     def _answer_contact(self) -> str:
@@ -241,7 +378,7 @@ class ChatSession:
         assert report is not None
         contact = report.meta.get("contact", {})
         rows = [f for f in report.findings if f.id in {"contact-details", "email-domain", "about-page"}]
-        lines = ["Who is behind the site:"]
+        lines = ["Contact details published on the scanned pages:"]
         if contact.get("emails"):
             lines.append(f"- Emails: {', '.join(contact['emails'])}")
         if contact.get("phones"):
@@ -263,18 +400,21 @@ class ChatSession:
     def _answer_verdict(self) -> str:
         report = self.report
         assert report is not None
-        listed = [f.label for f in report.findings if f.id.startswith("blocklist") and f.status == "fail"]
+        listed, imitating = _confirmed_risks(report)
         if listed:
-            return (f"Do not use {report.domain}. It is currently listed by {', '.join(listed)}. "
+            return (f"Do not use {report.domain}. At scan time it was flagged by {', '.join(f.label for f in listed)}. "
                     f"Score {report.score}/100, grade {report.grade}.")
-        imitating = [f for f in report.findings if f.id in IMPERSONATION_FINDINGS and f.status == "fail"]
         if imitating:
             return (f"Do not enter credentials on {report.domain}: it appears to imitate a brand. "
                     f"{imitating[0].evidence}. Score {report.score}/100, grade {report.grade}.")
-        if report.score >= 80:
-            take = "Transport, policy and reputation checks mostly pass; normal caution still applies to payments."
+        if not report.reachable:
+            take = "The scan could not verify that the site was reachable. It cannot assess the site reliably."
+        elif report.confidence == "low":
+            take = "Too few checks returned evidence for a confident assessment. Verify the operator independently before sharing information."
+        elif report.score >= 80:
+            take = "The checks that returned evidence mostly passed. A score cannot establish that a site is safe."
         elif report.score >= 65:
-            take = "It looks legitimate but leaves gaps. Check the contact page and privacy policy before entering personal data."
+            take = "The scan found gaps. Verify who runs the site before entering personal data."
         elif report.score >= 50:
             take = "Several important signals are missing or failing. Avoid entering credentials or payment details."
         else:

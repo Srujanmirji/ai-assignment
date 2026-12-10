@@ -6,3 +6,9 @@ venv/
 node_modules/
 .DS_Store
 *.log
+.env
+.claude/
+.impeccable/
+.playwright-mcp/
+.superbrain/
+static/redesign-check/

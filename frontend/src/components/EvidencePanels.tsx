@@ -16,7 +16,7 @@ export function RedirectPanel({ report }: { report: Report }) {
         <span className="panel-meta">{report.redirects.length} hop(s)</span>
       </header>
       {report.redirects.length === 0 ? (
-        <p className="empty">No redirect: the final URL answered directly.</p>
+        <p className="empty">No redirect hops were recorded.</p>
       ) : (
         <ol className="chain">
           {report.redirects.map((hop, index) => (
@@ -28,6 +28,7 @@ export function RedirectPanel({ report }: { report: Report }) {
                   {hop.status}
                 </span>
               </div>
+              {hop.location && <p className="chain-note"><code>{hop.location}</code></p>}
               {hop.note && <p className="chain-note">{hop.note}</p>}
             </li>
           ))}
@@ -99,6 +100,7 @@ export function ReputationPanel({ report }: { report: Report }) {
               </div>
               <p className="rep-summary">{entry.summary}</p>
               <p className="evidence">{entry.evidence}</p>
+              {Object.keys(entry.data).length > 0 && <details><summary>Source data</summary><pre>{JSON.stringify(entry.data, null, 2)}</pre></details>}
             </li>
           ))}
         </ul>
