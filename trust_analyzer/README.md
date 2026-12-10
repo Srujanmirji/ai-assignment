@@ -36,17 +36,30 @@ For frontend hot reload, run `npm run dev` in `trust_analyzer/frontend`; it prox
 
 | Category | Points | Checks |
 |---|---|---|
-| Transport & TLS | 16 | HTTPS in use, certificate valid and not expiring |
-| Policies & contact | 20 | Privacy 7, terms 5, about 3, contact page 3, contact details 2 |
+| Transport & TLS | 16 | HTTPS in use, certificate valid and not expiring (a certificate browsers would reject is a fail, not unavailable) |
+| Policies & contact | 20 | Privacy 7, terms 5, about 3, contact page 3, contact details 2. A page only counts if its text is about its kind |
 | Reputation | 18 | Domain age 8, Cloudflare 4, Quad9 2, Spamhaus 2, SURBL 2 |
-| Redirects & URL | 16 | Chain depth 6, redirect safety 4, URL hygiene 6 |
+| Redirects & URL | 16 | Chain depth 6, redirect safety 4, URL hygiene 6 (IP/punycode hosts, brand labels, lookalike and typosquat names, bait words) |
 | Security headers | 12 | HSTS 4, CSP 3, nosniff 2, frame options 2, referrer 1 |
 | Identity | 10 | Title 3, description 2, organisation markup 3, email domain 2 |
 | Trackers | 8 | Third-party tracker vendors |
 
-Headers deliberately carry 12 of 100 points: a missing header is a hardening gap, not evidence of a scam. Points are earned over the checks that actually ran, so a source outage never lowers a site's score. A site with fewer than 55 available points is capped at 70, and an unreachable site at 30. Grades: A ≥ 90, B ≥ 80, C ≥ 65, D ≥ 50, otherwise F.
+Headers deliberately carry 12 of 100 points: a missing header is a hardening gap, not evidence of a scam. Points are earned over the checks that actually ran, so a source outage never lowers a site's score. Grades: A ≥ 90, B ≥ 80, C ≥ 65, D ≥ 50, otherwise F.
+
+Points cannot express "this site is dangerous", so hard caps apply after normalisation; the lowest one wins:
+
+| Cap | Applied when |
+|---|---|
+| 20 | Any blocklist (Cloudflare, Quad9, Spamhaus, SURBL) lists the domain |
+| 30 | The site could not be reached |
+| 35 | A page whose title names a brand (as a whole word) with a password field on a foreign domain; a registrable name that disguises a brand (`paypa1.com`, `securepaypal.com`); or a brand label on someone else's domain (`paypal.evil.com`) together with a bait word in the hostname, a password field or a domain under 180 days old |
+| 70 | Fewer than 55 points of checks could run |
+
+Caps that lowered the score are listed with their reason in `caps` on the report (also `meta.caps`). A brand label alone on someone else's domain (`apple.stackexchange.com`) fails URL hygiene but is not capped. A domain whose registrable name is the brand under a listed country suffix (`amazon.in`, `google.co.in`) is not treated as impersonation; the same name under any other suffix (`paypal.xyz`) or as a tenant of a shared host (`paypal.vercel.app`) is. A name one edit away from a brand (`netfliix.com`) only loses URL-hygiene points, because real words sit that close too (`stream`/`steam`).
 
 Every finding is one of four states: `pass`, `partial`, `fail` or `unavailable`. Unavailable checks keep the reason they could not run and are excluded from the denominator.
+
+When a site answers with an anti-bot challenge page (Akamai, Cloudflare, PerimeterX, DataDome, Imperva, AWS WAF, Sucuri) instead of its content, the header, policy, identity and tracker checks are marked unavailable rather than failed, and `meta.bot_challenge` names the vendor. The thin-evidence cap then holds the score at 70 with low confidence, since the page itself could not be judged.
 
 ## Safety
 
@@ -71,4 +84,4 @@ python3 -m pytest trust_analyzer/tests -q
 
 ## Limitations
 
-These are heuristics, not a verdict: one homepage plus up to six same-site pages. There is no crawl beyond policy and contact pages, no screenshot analysis and no paid feed. A dishonest site can still look clean, and an honest site can lose points for missing headers or organisation markup.
+These are heuristics, not a verdict: one homepage plus up to twelve same-site requests for policy, about and contact pages (the link in the homepage, then common paths). Policies hosted on another registrable domain (Wikimedia-style foundation links) or rendered only by JavaScript are not found and score as missing. Brand checks cover a fixed list of about thirty brands; a brand name registered under one of about thirty-five major country suffixes is assumed to belong to the brand, and the list of other brand-owned domains (`live.com`, `googleblog.com`) is hand-maintained. There is no crawl beyond policy and contact pages, no screenshot analysis and no paid feed. A dishonest site can still look clean, and an honest site can lose points for missing headers or organisation markup.

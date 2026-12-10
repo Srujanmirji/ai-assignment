@@ -595,6 +595,16 @@ button {
   color: var(--faint);
 }
 
+.score-cap {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+  border-left: 2px solid var(--bad);
+  padding-left: 10px;
+  max-width: 60ch;
+  overflow-wrap: anywhere;
+}
+
 .score-note {
   font-size: 12px;
   line-height: 1.5;

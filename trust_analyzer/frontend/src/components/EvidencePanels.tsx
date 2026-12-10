@@ -63,6 +63,7 @@ export function PagesPanel({ report }: { report: Report }) {
                 <span className="page-meta">
                   {page.error ? "error" : `HTTP ${page.status}`}
                   {!page.error && ` · ${page.chars.toLocaleString()} chars`}
+                  {!page.error && !page.relevant && " · not counted"}
                 </span>
               </div>
               <p className="page-via">
