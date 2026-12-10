@@ -9,7 +9,7 @@ from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
-from .safety import FetchResult, registrable_domain, safe_fetch
+from safety import FetchResult, registrable_domain, safe_fetch
 
 KINDS = ("privacy", "terms", "about", "contact")
 

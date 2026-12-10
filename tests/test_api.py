@@ -3,8 +3,8 @@ import logging
 import pytest
 from fastapi.testclient import TestClient
 
-from trust_analyzer import app as app_module
-from trust_analyzer.safety import UnsafeUrl
+import app as app_module
+from safety import UnsafeUrl
 
 
 @pytest.fixture

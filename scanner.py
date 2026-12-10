@@ -29,9 +29,9 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 
-from . import reputation
-from .crawler import PageRecord, crawl_site, page_text
-from .safety import (
+import reputation
+from crawler import PageRecord, crawl_site, page_text
+from safety import (
     FetchResult,
     Hop,
     UnsafeUrl,

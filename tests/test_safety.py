@@ -6,8 +6,8 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from trust_analyzer import safety
-from trust_analyzer.safety import (
+import safety
+from safety import (
     SHARED_HOSTING_SUFFIXES,
     UnsafeUrl,
     ip_is_public,

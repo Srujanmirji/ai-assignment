@@ -1,7 +1,7 @@
 import pytest
 
-from trust_analyzer.narrator import ChatSession, _looks_like_url, extract_url
-from trust_analyzer.scanner import Finding, Report, compute_score, grade_for, score_caps
+from narrator import ChatSession, _looks_like_url, extract_url
+from scanner import Finding, Report, compute_score, grade_for, score_caps
 
 
 def test_url_detection() -> None:

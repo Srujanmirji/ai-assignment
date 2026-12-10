@@ -12,9 +12,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .narrator import ChatSession, extract_url
-from .safety import UnsafeUrl
-from .scanner import scan
+from narrator import ChatSession, extract_url
+from safety import UnsafeUrl
+from scanner import scan
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"

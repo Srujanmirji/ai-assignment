@@ -4,9 +4,9 @@ import ssl
 import pytest
 from bs4 import BeautifulSoup
 
-from trust_analyzer import scanner
-from trust_analyzer.safety import FetchResult, Hop, registrable_domain
-from trust_analyzer.scanner import (
+import scanner
+from safety import FetchResult, Hop, registrable_domain
+from scanner import (
     Finding,
     Report,
     _contact_details,

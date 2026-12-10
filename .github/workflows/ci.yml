@@ -18,13 +18,13 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r trust_analyzer/requirements.txt ruff==0.17.6
+          pip install -r requirements.txt ruff==0.17.6
 
       - name: Lint
-        run: ruff check trust_analyzer
+        run: ruff check .
 
       - name: Test
-        run: python -m pytest trust_analyzer/tests -q
+        run: python -m pytest -q
 
   frontend:
     runs-on: ubuntu-latest
@@ -35,12 +35,12 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: trust_analyzer/frontend/package-lock.json
+          cache-dependency-path: frontend/package-lock.json
 
       - name: Install
-        working-directory: trust_analyzer/frontend
+        working-directory: frontend
         run: npm ci
 
       - name: Type-check and build
-        working-directory: trust_analyzer/frontend
+        working-directory: frontend
         run: npm run build

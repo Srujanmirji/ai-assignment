@@ -1,8 +1,8 @@
 import asyncio
 
-from trust_analyzer import crawler
-from trust_analyzer.crawler import discover_links, page_text
-from trust_analyzer.safety import FetchResult
+import crawler
+from crawler import discover_links, page_text
+from safety import FetchResult
 
 HTML = """
 <html><head><title>Acme — Home</title><script>var x=1</script></head>
