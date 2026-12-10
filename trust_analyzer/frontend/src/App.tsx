@@ -177,6 +177,11 @@ export default function App() {
                   <p className="score-url">
                     <code>{report.final_url}</code>
                   </p>
+                  {report.caps.length > 0 && (
+                    <p className="score-cap">
+                      Score capped at {report.caps[0].limit}. {report.caps[0].reason}
+                    </p>
+                  )}
                   <div className="score-stats">
                     <div>
                       <span className="stat-key">Confidence</span>

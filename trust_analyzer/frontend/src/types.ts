@@ -36,6 +36,14 @@ export interface CrawledPage {
   chars: number;
   error: string | null;
   discovered_via: string;
+  /** Loaded and actually about its kind; only relevant pages earn points. */
+  relevant: boolean;
+}
+
+/** A ceiling that lowered the score below what the points alone give. */
+export interface ScoreCap {
+  limit: number;
+  reason: string;
 }
 
 export interface ReputationEntry {
@@ -67,6 +75,7 @@ export interface ReportMeta {
   trackers?: string[];
   reputation?: Record<string, ReputationEntry>;
   home?: { status: number; error: string | null; resolved_ip: string; content_type: string };
+  caps?: ScoreCap[];
 }
 
 export interface Report {
@@ -81,6 +90,8 @@ export interface Report {
   findings: Finding[];
   categories: Category[];
   issues: { id: string; label: string; severity: string; evidence: string }[];
+  /** Lowest first: the first entry is the cap that set the score. */
+  caps: ScoreCap[];
   redirects: RedirectHop[];
   pages: CrawledPage[];
   meta: ReportMeta;

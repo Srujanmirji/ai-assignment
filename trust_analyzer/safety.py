@@ -5,9 +5,10 @@ Every outbound request goes through ``safe_fetch``:
 1. The URL is validated (scheme, port, no credentials, no obvious special host).
 2. The host is resolved and every address must be public (blocks 127/8, 10/8,
    169.254/16, ::1, fc00::/7 and the cloud metadata addresses).
-3. The validated addresses are pinned for the duration of the request by
-   replacing ``socket.getaddrinfo`` under a lock, so a second DNS answer cannot
-   redirect the connection into the internal network (DNS rebinding).
+3. The connection is made straight to a validated address (the hostname is not
+   resolved a second time), while the Host header, TLS SNI and certificate
+   check keep using the real hostname, so a second DNS answer cannot redirect
+   the connection into the internal network (DNS rebinding).
 4. Redirects are followed by hand, one hop at a time, so each new host is
    validated and pinned again.
 """
@@ -15,9 +16,9 @@ Every outbound request goes through ``safe_fetch``:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import ipaddress
 import socket
+import zlib
 from dataclasses import dataclass, field
 from urllib.parse import urlparse, urlsplit
 
@@ -30,6 +31,7 @@ USER_AGENT = (
 
 MAX_REDIRECTS = 6
 MAX_BYTES = 1_500_000
+HOP_DEADLINE = 20.0  # seconds for one hop, headers and body; the httpx timeouts only bound each read
 ALLOWED_PORTS = {None, 80, 443}
 BLOCKED_HOSTNAMES = {
     "localhost",
@@ -42,7 +44,16 @@ BLOCKED_HOSTNAMES = {
 # Addresses that must never be reached, regardless of how they were resolved.
 EXTRA_BLOCKED_NETS = [ipaddress.ip_network("100.100.100.200/32")]
 
-_PIN_LOCK = asyncio.Lock()
+# Multi-tenant hosts where each subdomain belongs to a different customer, so the
+# tenant label is part of the registrable domain (evil.vercel.app, not vercel.app).
+# ponytail: hand-maintained list (and a two-level ccTLD heuristic below); swap for
+# the Public Suffix List if coverage matters.
+SHARED_HOSTING_SUFFIXES = frozenset({
+    "vercel.app", "netlify.app", "github.io", "pages.dev", "web.app", "firebaseapp.com",
+    "herokuapp.com", "blogspot.com", "workers.dev", "onrender.com", "glitch.me",
+    "weebly.com", "wixsite.com", "godaddysites.com", "azurewebsites.net",
+    "cloudfront.net", "s3.amazonaws.com", "r2.dev",
+})
 
 
 class UnsafeUrl(ValueError):
@@ -115,7 +126,12 @@ def validate_url(raw: str) -> str:
         raise UnsafeUrl("URL is longer than 2048 characters")
     if not raw.lower().startswith(("http://", "https://")):
         raw = "https://" + raw
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+        wire = httpx.URL(raw)  # the parser that builds the request: reject what it rejects
+        wire.host  # decoding the IDNA host is where a bad xn-- label raises
+    except (ValueError, httpx.InvalidURL) as exc:  # idna errors are ValueErrors
+        raise UnsafeUrl("URL could not be parsed") from exc
     if parts.scheme not in {"http", "https"}:
         raise UnsafeUrl(f"Only http and https URLs can be scanned, not {parts.scheme!r}")
     if parts.username or parts.password:
@@ -135,7 +151,15 @@ def validate_url(raw: str) -> str:
         raise UnsafeUrl(f"Refusing to scan private or reserved address {host}")
     if "." not in host and not is_ip_literal(host):
         raise UnsafeUrl(f"{host!r} is not a public domain name")
+    if (parts.hostname or "").endswith("."):
+        # No certificate names "example.com.", so fetch the fully-qualified name without its dot.
+        return str(wire.copy_with(host=host))
     return raw
+
+
+def _wire_host(url: str) -> str:
+    """The ASCII host httpx sends as Host and SNI (IDNA 2008), so DNS resolves that same name."""
+    return httpx.URL(url).raw_host.decode("ascii")
 
 
 async def resolve_public_ips(host: str) -> list[str]:
@@ -150,7 +174,7 @@ async def resolve_public_ips(host: str) -> list[str]:
         infos = await asyncio.wait_for(
             loop.getaddrinfo(host, None, type=socket.SOCK_STREAM), timeout=8
         )
-    except (TimeoutError, socket.gaierror, OSError) as exc:
+    except (TimeoutError, socket.gaierror, OSError, UnicodeError) as exc:  # UnicodeError: a label DNS cannot encode
         raise UnsafeUrl(f"DNS lookup for {host} failed") from exc
     ips = sorted({info[4][0] for info in infos})
     if not ips:
@@ -163,41 +187,52 @@ async def resolve_public_ips(host: str) -> list[str]:
     return ips
 
 
-@contextlib.asynccontextmanager
-async def pinned_dns(host: str, ips: list[str]):
-    """Force name resolution for ``host`` to ``ips`` while the request runs."""
-    async with _PIN_LOCK:
-        original = socket.getaddrinfo
-        wanted = host.strip().lower()
-        port_addresses = [(ip, 0) for ip in ips]
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 
-        def patched(h, port, *args, **kwargs):
-            if isinstance(h, (bytes, bytearray)):
-                h = h.decode()
-            if isinstance(h, str) and h.strip().lower() == wanted:
-                family = kwargs.get("family") or (args[0] if args else 0)
-                results = []
-                for ip, _ in port_addresses:
-                    is_v6 = ":" in ip
-                    if family not in (0, socket.AF_UNSPEC, socket.AF_INET6 if is_v6 else socket.AF_INET):
-                        continue
-                    sockaddr = (ip, port, 0, 0) if is_v6 else (ip, port)
-                    results.append((socket.AF_INET6 if is_v6 else socket.AF_INET, socket.SOCK_STREAM, 6, "", sockaddr))
-                if results:
-                    return results
-            return original(h, port, *args, **kwargs)
 
-        socket.getaddrinfo = patched  # type: ignore[assignment]
+class _PinnedTransport(httpx.AsyncHTTPTransport):
+    """Connects to ``ip`` instead of resolving the request host again.
+
+    The Host header was already built from the real URL; TLS SNI and certificate
+    verification stay bound to the real hostname through ``sni_hostname``.
+    """
+
+    ip = ""
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        pinned = httpx.Request(
+            request.method,
+            request.url.copy_with(host=self.ip),  # httpx brackets IPv6 literals
+            headers=request.headers,
+            stream=request.stream,
+            extensions={**request.extensions, "sni_hostname": request.url.raw_host.decode("ascii")},
+        )
+        return await super().handle_async_request(pinned)
+
+
+def _is_redirect(response: httpx.Response) -> bool:
+    return response.status_code in REDIRECT_STATUSES and bool(response.headers.get("location"))
+
+
+async def _request_once(
+    client: httpx.AsyncClient, transport: _PinnedTransport, url: str, ips: list[str], max_bytes: int
+) -> tuple[httpx.Response, str]:
+    """One hop: returns the closed response and its body (empty for redirects)."""
+    candidates = sorted(ips, key=lambda ip: ":" in ip)  # IPv4 first
+    for ip in candidates:
+        transport.ip = ip
         try:
-            yield
+            response = await client.send(client.build_request("GET", url), stream=True)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            if ip == candidates[-1]:
+                raise
+            continue
+        try:
+            body = "" if _is_redirect(response) else await _read_limited(response, max_bytes)
         finally:
-            socket.getaddrinfo = original  # type: ignore[assignment]
-
-
-async def _request_once(client: httpx.AsyncClient, url: str, ips: list[str]) -> httpx.Response:
-    host = (urlparse(url).hostname or "").lower()
-    async with pinned_dns(host, ips):
-        return await client.get(url, follow_redirects=False)
+            await response.aclose()
+        return response, body
+    raise httpx.ConnectError(f"No address to connect to for {url}")
 
 
 async def safe_fetch(
@@ -209,27 +244,41 @@ async def safe_fetch(
 ) -> FetchResult:
     """Fetch a URL following redirects manually, validating every hop."""
     hops: list[Hop] = []
-    result = FetchResult(url=raw_url, final_url=raw_url, status=0)
+    result = FetchResult(url=raw_url, final_url=raw_url, status=0, hops=hops)
 
     try:
         current = validate_url(raw_url)
-        ips = await resolve_public_ips(urlparse(current).hostname or "")
+        ips = await resolve_public_ips(_wire_host(current))
         result.resolved_ip = ips[0]
     except UnsafeUrl as exc:
         result.error = str(exc)
         result.error_kind = "blocked"
         return result
 
-    headers = {"User-Agent": USER_AGENT, "Accept": accept, "Accept-Language": "en-US,en;q=0.9"}
+    # Connection: close so a connection authenticated for one hostname is never
+    # reused for another hostname that happens to share the pinned IP.
+    # Accept-Encoding: only gzip, which _read_limited inflates itself up to the byte cap.
+    headers = {"User-Agent": USER_AGENT, "Accept": accept, "Accept-Language": "en-US,en;q=0.9",
+               "Accept-Encoding": "gzip", "Connection": "close"}
     timeout = httpx.Timeout(12.0, connect=8.0)
+    transport = _PinnedTransport()
 
-    async with httpx.AsyncClient(headers=headers, timeout=timeout, follow_redirects=False) as client:
+    async with httpx.AsyncClient(
+        headers=headers, timeout=timeout, follow_redirects=False, transport=transport
+    ) as client:
         for _ in range(max_redirects + 1):
             try:
-                response = await _request_once(client, current, ips)
-            except httpx.TimeoutException as exc:
+                async with asyncio.timeout(HOP_DEADLINE):
+                    response, body = await _request_once(client, transport, current, ips, max_bytes)
+            except (httpx.TimeoutException, TimeoutError) as exc:
                 result.error = f"Timed out contacting {urlparse(current).hostname}: {exc.__class__.__name__}"
                 result.error_kind = "timeout"
+                result.final_url = current
+                return result
+            except ValueError:
+                # httpx parses Location itself while sending, and lets a bad xn-- label escape as an idna error.
+                result.error = f"Redirect from {current} was blocked: the Location header is not a usable URL"
+                result.error_kind = "blocked"
                 result.final_url = current
                 return result
             except (httpx.HTTPError, OSError) as exc:
@@ -239,19 +288,17 @@ async def safe_fetch(
                 return result
 
             location = response.headers.get("location")
-            hops.append(Hop(url=current, status=response.status_code,
-                            location=httpx.URL(current).join(location).__str__() if location else None))
+            hops.append(Hop(url=current, status=response.status_code, location=location))
             result.status = response.status_code
             result.headers = {k.lower(): v for k, v in response.headers.items()}
             result.content_type = response.headers.get("content-type", "")
             result.final_url = current
 
-            if response.status_code in {301, 302, 303, 307, 308} and location:
-                target = str(httpx.URL(current).join(location))
+            if _is_redirect(response):
                 try:
-                    target = validate_url(target)
-                    new_ips = await resolve_public_ips(urlparse(target).hostname or "")
-                except UnsafeUrl as exc:
+                    target = validate_url(str(httpx.URL(current).join(location)))
+                    new_ips = await resolve_public_ips(_wire_host(target))
+                except (ValueError, httpx.InvalidURL) as exc:  # UnsafeUrl, or a Location that is not a URL
                     hops[-1].note = f"redirect blocked: {exc}"
                     result.error = f"Redirect from {current} was blocked: {exc}"
                     result.error_kind = "blocked"
@@ -261,8 +308,7 @@ async def safe_fetch(
                 result.resolved_ip = new_ips[0]
                 continue
 
-            raw = await _read_limited(response, max_bytes)
-            result.body = raw
+            result.body = body
             return result
 
     result.error = "Too many redirects"
@@ -271,14 +317,27 @@ async def safe_fetch(
 
 
 async def _read_limited(response: httpx.Response, max_bytes: int) -> str:
+    """At most ``max_bytes`` off the wire and at most ``max_bytes`` after inflating.
+
+    The body is read raw: httpx's own decoders inflate a whole chunk before any
+    size check can run, so a few KB of brotli or gzip could allocate gigabytes.
+    """
+    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+    if encoding not in {"", "identity", "gzip", "x-gzip", "deflate"}:
+        raise httpx.DecodingError(f"Unrequested Content-Encoding {encoding!r}")
     chunks: list[bytes] = []
     size = 0
-    async for chunk in response.aiter_bytes():
+    async for chunk in response.aiter_raw():
         chunks.append(chunk)
         size += len(chunk)
         if size >= max_bytes:
             break
     data = b"".join(chunks)[:max_bytes]
+    if encoding not in {"", "identity"}:
+        try:
+            data = zlib.decompressobj(wbits=47).decompress(data, max_bytes)  # 47: gzip or zlib header
+        except zlib.error as exc:
+            raise httpx.DecodingError(f"Bad {encoding} body") from exc
     charset = response.encoding or "utf-8"
     try:
         return data.decode(charset, errors="replace")
@@ -294,6 +353,9 @@ def registrable_domain(host: str) -> str:
     parts = host.split(".")
     if len(parts) <= 2:
         return host
+    for size in (3, 2):
+        if len(parts) > size and ".".join(parts[-size:]) in SHARED_HOSTING_SUFFIXES:
+            return ".".join(parts[-size - 1:])
     two_level = {"co", "com", "net", "org", "gov", "ac", "edu", "or", "ne", "go"}
     if parts[-2] in two_level and len(parts[-1]) == 2:
         return ".".join(parts[-3:])

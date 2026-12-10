@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import re
 import ssl
 import time
@@ -32,6 +33,7 @@ from . import reputation
 from .crawler import PageRecord, crawl_site, page_text
 from .safety import (
     FetchResult,
+    Hop,
     UnsafeUrl,
     is_ip_literal,
     registrable_domain,
@@ -97,10 +99,71 @@ BRAND_DOMAINS = {
     "venmo": "venmo.com", "cashapp": "cash.app", "zelle": "zellepay.com",
 }
 
+# Other registrable domains the brand owners themselves run.
+# ponytail: hand-maintained. A brand label on a root missing here fails URL hygiene, and
+# is capped only with a second signal (see _imitation_finding). Extend when a real host is misflagged.
+BRAND_OWNED_ROOTS = frozenset(BRAND_DOMAINS.values()) | {
+    "live.com", "office.com", "office365.com", "google-analytics.com", "googleblog.com",
+    "google.github.io", "microsoft.github.io", "facebook.github.io", "amazon-adsystem.com",
+    "icloud-content.com", "apple-cloudkit.com", "instagram-engineering.com", "adobelogin.com",
+    "paypal.me", "steamcommunity.com",
+}
+# Country suffixes under which a brand-named domain (amazon.in, google.co.uk) is taken to be
+# the brand's own. ponytail: major markets, not per brand; under any other suffix
+# (paypal.xyz, paypal.com.co) the name is a foreign root. Swap for per-brand lists if it misfires.
+BRAND_COUNTRY_SUFFIXES = frozenset({
+    "at", "be", "ca", "ch", "cn", "de", "dk", "es", "fi", "fr", "ie", "in", "it", "jp", "nl",
+    "no", "pl", "pt", "se", "sg", "ae", "sa", "eg",
+    "co.in", "co.jp", "co.kr", "co.nz", "co.uk", "co.za",
+    "com.au", "com.br", "com.hk", "com.mx", "com.sg", "com.tr",
+})
+
 PHISHY_WORDS = (
     "login", "signin", "sign-in", "verify", "verification", "secure", "account",
     "update", "billing", "wallet", "recovery", "unlock", "confirm", "password",
 )
+
+# Characters phishers swap in for letters. "1" stands for either l or i.
+HOMOGLYPHS = (("0", "o"), ("3", "e"), ("5", "s"), ("rn", "m"), ("vv", "w"))
+TYPO_MIN_BRAND_LEN = 5  # shorter brands (dhl, usps, hsbc) are one edit away from too many real names
+ORG_TYPES = frozenset({"Organization", "Corporation", "LocalBusiness", "OnlineStore"})
+JSON_LD_MAX_DEPTH = 8
+
+# Hard ceilings applied after normalisation: (limit, reason).
+CAP_BLOCKLISTED = 20
+CAP_IMPERSONATION = 35
+CAP_UNREACHABLE = 30
+CAP_THIN_EVIDENCE = 70
+MIN_EVIDENCE_POINTS = 55
+# Findings that cap the score at CAP_IMPERSONATION when they fail: id -> reason shown to the user.
+IMPERSONATION_FINDINGS = {
+    "impersonation": "Brand impersonation",
+    "brand-lookalike": "Hostname imitates a known brand",
+}
+YOUNG_DOMAIN_DAYS = 180
+
+BAIT_ONLY_RE = re.compile("(?:" + "|".join(w.replace("-", "") for w in PHISHY_WORDS) + ")+")
+# "Sign in with Google or Apple" offers a federated login; it does not claim to be either brand.
+_BRAND_ALT = "|".join(BRAND_DOMAINS)
+FEDERATED_RE = re.compile(
+    rf"\b(?:with|via|using)\s+(?:your\s+)?(?:{_BRAND_ALT})(?:\s*(?:,|/|or|and)\s*(?:{_BRAND_ALT}))*\b"
+)
+
+# Anti-bot interstitials served instead of the site. Scoring one as the site would
+# fail every content check, so the page-derived checks become unavailable instead.
+# ponytail: hand-maintained marker list; extend when a new vendor shows up in scans.
+BOT_CHALLENGE_MARKERS = (
+    ("Akamai", ("bm-verify", "triggerinterstitialchallenge", "_abck")),
+    ("Cloudflare", ("cf-chl-", "cf_chl_opt", "just a moment...", "attention required! | cloudflare",
+                    "/cdn-cgi/challenge-platform/h/")),
+    ("PerimeterX", ("px-captcha", "_pxcaptcha", "captcha.px-cdn.net")),
+    ("DataDome", ("captcha-delivery.com",)),
+    ("Imperva", ("_incapsula_resource", "incapsula incident id")),
+    ("AWS WAF", ("awswafintegration", "challenge.compact.js")),
+    ("Sucuri", ("sucuri_cloudproxy_js", "sucuri website firewall")),
+)
+# Real pages can embed challenge scripts too; an interstitial has almost no visible text.
+BOT_CHALLENGE_MAX_TEXT = 600
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 PHONE_RE = re.compile(r"(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?)?\d{3,4}[\s.-]\d{3,4}[\s.-]?\d{0,4}")
@@ -160,6 +223,7 @@ class Report:
             })
         payload = asdict(self)
         payload["categories"] = cats
+        payload["caps"] = self.meta.get("caps", [])
         payload["issues"] = [
             {"id": f.id, "label": f.label, "severity": _severity(f), "evidence": f.evidence}
             for f in self.findings if f.status in {"fail", "partial"}
@@ -192,20 +256,46 @@ def _rollup(rows: list[Finding]) -> str:
     return "pass"
 
 
+def _available_max(findings: list[Finding]) -> float:
+    return sum(f.max_points for f in findings if f.status != "unavailable")
+
+
+def _raw_score(findings: list[Finding]) -> int:
+    available_max = _available_max(findings)
+    return round(100 * sum(f.points for f in findings) / available_max) if available_max else 0
+
+
+def score_caps(findings: list[Finding], home_error: str | None = None) -> list[dict]:
+    """Ceilings that actually lowered this score, lowest first: ``{"limit", "reason"}``.
+
+    Points alone cannot express "this site is dangerous": a blocklist listing is
+    worth a few points and an impersonation finding none, so those are ceilings.
+    """
+    caps: list[tuple[int, str]] = []
+    listed = [f.label for f in findings if f.id.startswith("blocklist-") and f.status == "fail"]
+    if listed:
+        caps.append((CAP_BLOCKLISTED, f"Listed as malicious by {', '.join(listed)}"))
+    for f in findings:
+        if f.status == "fail" and f.id in IMPERSONATION_FINDINGS:
+            caps.append((CAP_IMPERSONATION, f"{IMPERSONATION_FINDINGS[f.id]}: {f.evidence}"))
+    if home_error:
+        caps.append((CAP_UNREACHABLE, f"The site could not be reached: {home_error}"))
+    elif _available_max(findings) < MIN_EVIDENCE_POINTS:
+        caps.append((CAP_THIN_EVIDENCE, "Too few checks could run to trust a higher score"))
+    raw = _raw_score(findings)
+    return [{"limit": limit, "reason": reason} for limit, reason in sorted(caps) if limit < raw]
+
+
 def compute_score(findings: list[Finding], home_error: str | None = None) -> tuple[int, str]:
     """Normalise earned points over the checks that actually ran, out of 100.
 
     Unavailable checks leave the denominator, so our own outages never lower a
-    site's score. A thin evidence base is capped instead of trusted.
+    site's score. A thin evidence base is capped instead of trusted, and so is
+    a site that is unreachable, blocklisted or imitating a brand (see score_caps).
     """
-    available_max = sum(f.max_points for f in findings if f.status != "unavailable")
-    earned = sum(f.points for f in findings)
-    score = round(100 * earned / available_max) if available_max else 0
-    if not home_error and available_max < 55:
-        score = min(score, 70)
-    if home_error:
-        score = min(score, 30)
-    confidence = "high" if available_max >= 80 else ("medium" if available_max >= 55 else "low")
+    available_max = _available_max(findings)
+    score = min([_raw_score(findings), *(c["limit"] for c in score_caps(findings, home_error))])
+    confidence = "high" if available_max >= 80 else ("medium" if available_max >= MIN_EVIDENCE_POINTS else "low")
     return score, confidence
 
 
@@ -248,11 +338,47 @@ async def tls_probe(host: str) -> dict:
                 await writer.wait_closed()
     except UnsafeUrl as exc:
         info["error"] = str(exc)
-    except (ssl.SSLError, ssl.CertificateError) as exc:
+    except ssl.CertificateError as exc:  # expired, self-signed, wrong host, untrusted issuer
+        info["rejected"] = True
         info["error"] = f"certificate rejected: {exc.__class__.__name__}: {exc}"
+    except ssl.SSLError as exc:
+        info["error"] = f"TLS handshake failed: {exc.__class__.__name__}: {exc}"
     except (TimeoutError, OSError) as exc:
         info["error"] = f"no TLS handshake possible: {exc.__class__.__name__}"
     return info
+
+
+def _tls_finding(tls: dict, host: str) -> Finding:
+    if tls.get("ok"):
+        days = tls.get("days_left")
+        status, pts = ("partial", 4) if days is not None and days < 14 else ("pass", 8)
+        return Finding(
+            "tls", "TLS certificate", "transport", pts, 8, status,
+            f"{tls.get('version', 'TLS')} with {tls.get('cipher', 'unknown cipher')}; certificate issued by "
+            f"{tls.get('issuer') or 'unknown CA'}, valid for {days} more day(s); handshake with {tls.get('ip')}",
+            "" if status == "pass" else "Renew the certificate before it expires.",
+        )
+    if tls.get("rejected"):
+        return Finding(
+            "tls", "TLS certificate", "transport", 0, 8, "fail",
+            f"{host}:443 presented a certificate browsers would refuse ({tls.get('error')})",
+            "Install a valid, unexpired certificate from a trusted CA that covers this hostname.",
+        )
+    return Finding(
+        "tls", "TLS certificate", "transport", 0, 8, "unavailable",
+        f"TLS handshake to {host}:443 did not complete ({tls.get('error') or 'unknown error'})",
+    )
+
+
+def _bot_challenge(html: str) -> str:
+    """Name of the anti-bot vendor if ``html`` is a challenge page, else ""."""
+    if len(page_text(html)[1]) > BOT_CHALLENGE_MAX_TEXT:
+        return ""
+    lowered = html.lower()
+    for vendor, markers in BOT_CHALLENGE_MARKERS:
+        if any(marker in lowered for marker in markers):
+            return vendor
+    return ""
 
 
 def _header_value(headers: dict[str, str], name: str) -> str:
@@ -290,19 +416,132 @@ def _contact_details(text: str) -> dict:
     return {"emails": emails[:5], "phones": sorted(phones)[:3], "addresses": addresses[:3]}
 
 
+def _find_org(node: object, depth: int = 0) -> tuple[str, dict] | None:
+    """Depth-first search of parsed JSON-LD for the first organisation: (type, object)."""
+    if depth > JSON_LD_MAX_DEPTH:
+        return None
+    if isinstance(node, dict):
+        types = node.get("@type")
+        types = types if isinstance(types, list) else [types]
+        for kind in types:
+            if isinstance(kind, str) and kind in ORG_TYPES:
+                return kind, node
+        children: list = list(node.values())
+    elif isinstance(node, list):
+        children = node
+    else:
+        return None
+    for child in children:
+        found = _find_org(child, depth + 1)
+        if found:
+            return found
+    return None
+
+
 def _has_org_markup(soup: BeautifulSoup) -> str:
-    import json
     for block in soup.find_all("script", attrs={"type": "application/ld+json"}):
-        raw = block.string or block.get_text() or ""
-        for candidate in re.findall(r"\{.*?\}", raw, re.DOTALL)[:20]:
-            try:
-                data = json.loads(candidate)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(data, dict) and data.get("@type") in {"Organization", "Corporation", "LocalBusiness", "OnlineStore"}:
-                name = data.get("name") or data.get("@id") or "organization"
-                return f"schema.org {data['@type']} markup present ({name})"
+        try:
+            data = json.loads(block.string or block.get_text() or "")
+        except (json.JSONDecodeError, RecursionError):
+            continue
+        found = _find_org(data)
+        if found:
+            kind, org = found
+            name = org.get("name") or org.get("@id") or "organization"
+            return f"schema.org {kind} markup present ({name})"
     return ""
+
+
+def _edit_distance_is_one(a: str, b: str) -> bool:
+    """True when one insertion, deletion or substitution turns a into b."""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) > len(b):
+        a, b = b, a
+    i = next((k for k in range(len(a)) if a[k] != b[k]), len(a))
+    return a[i + 1:] == b[i + 1:] if len(a) == len(b) else a[i:] == b[i + 1:]
+
+
+def _deglyph(label: str) -> set[str]:
+    """The label read the way the eye reads it: digit and letter-pair lookalikes undone."""
+    for fake, real in HOMOGLYPHS:
+        label = label.replace(fake, real)
+    return {label.replace("1", "l"), label.replace("1", "i")}
+
+
+def _owns_brand_name(root: str, brand: str) -> bool:
+    """amazon.in or google.co.in: the registrable name is the brand, under a country suffix.
+
+    Anyone can register the name under a generic suffix (paypal.xyz) or as a tenant
+    of a shared host (paypal.vercel.app), so those never qualify.
+    """
+    name, _, suffix = root.partition(".")
+    return name == brand and suffix in BRAND_COUNTRY_SUFFIXES
+
+
+def _lookalike(name: str) -> tuple[str, bool]:
+    """Compare a registrable name label with every brand: (signal, is_major)."""
+    if name in BRAND_DOMAINS:
+        return "", False
+    readings = _deglyph(name)
+    for brand in BRAND_DOMAINS:
+        if brand in readings:
+            return f"lookalike of the '{brand}' brand: '{name}' swaps in look-alike characters", True
+        for reading in readings | {name}:
+            # Only bait words may surround the brand, so "purchase-update" is not a 'chase' lookalike.
+            rest = re.sub(r"[^a-z]", "", reading.replace(brand, "", 1))
+            if brand in reading and BAIT_ONLY_RE.fullmatch(rest):
+                return f"lookalike of the '{brand}' brand: '{name}' wraps it in credential bait words", True
+    for brand in BRAND_DOMAINS:
+        # ponytail: one edit also hits real names (email/gmail, stream/steam), so it only
+        # costs points and never caps. Promote to major if a dictionary allowlist is added.
+        if len(brand) >= TYPO_MIN_BRAND_LEN and _edit_distance_is_one(name, brand):
+            return f"domain name '{name}' is one character away from the '{brand}' brand", False
+    return "", False
+
+
+def _brand_imitation(host: str) -> tuple[str, str]:
+    """(signal, kind) when the host borrows a brand it does not own.
+
+    kind is "label" (a brand as a hostname label on someone else's domain),
+    "lookalike" (the registrable name is a disguised brand), "typo" (one edit away) or "".
+    """
+    root = registrable_domain(host)
+    if root in BRAND_OWNED_ROOTS or is_ip_literal(host):
+        return "", ""
+    for brand, official in BRAND_DOMAINS.items():
+        if _owns_brand_name(root, brand):
+            continue
+        if any(
+            label == brand
+            or label.startswith((brand + "-", brand + "_"))
+            or label.endswith("-" + brand)
+            for label in host.split(".")
+        ):
+            return (f"hostname label impersonates the '{brand}' brand while the registrable domain "
+                    f"is {root}, not {official}"), "label"
+    signal, major = _lookalike(root.split(".")[0])
+    return signal, ("lookalike" if major else "typo") if signal else ""
+
+
+def _imitation_finding(host: str, has_password: bool, young: bool) -> Finding | None:
+    """The finding that caps the score when the host poses as a brand, or None.
+
+    A disguised brand name (paypa1.com) is enough on its own. A plain brand label on
+    someone else's domain is also how apple.stackexchange.com is built, so it only
+    caps with a second signal; alone it just fails URL hygiene.
+    """
+    signal, kind = _brand_imitation(host)
+    backing = [text for present, text in (
+        (any(word in host for word in PHISHY_WORDS), "credential bait words in the hostname"),
+        (has_password, "a password field on the page"),
+        (young, f"a domain registered under {YOUNG_DOMAIN_DAYS} days ago"),
+    ) if present]
+    if kind == "lookalike" or (kind == "label" and backing):
+        return Finding("brand-lookalike", "Brand lookalike host", "redirects", 0, 0, "fail",
+                       signal + (f", together with {' and '.join(backing)}" if backing else ""),
+                       "If this is not the brand's real site, do not enter credentials.")
+    return None
 
 
 def _url_hygiene(url: str, domain: str) -> tuple[float, list[str]]:
@@ -327,24 +566,18 @@ def _url_hygiene(url: str, domain: str) -> tuple[float, list[str]]:
     if len(labels) > 4:
         signals.append(f"{len(labels)} labels in the hostname (unusually deep subdomain nesting)")
     root = registrable_domain(host)
-    for brand, official in BRAND_DOMAINS.items():
-        if root == official:
-            continue
-        if any(
-            label == brand
-            or label.startswith((brand + "-", brand + "_"))
-            or label.endswith("-" + brand)
-            for label in labels
-        ):
-            signals.append(
-                f"hostname label impersonates the '{brand}' brand while the registrable domain is {root}, not {official}"
-            )
-            major = True
-            break
+    name = root.split(".")[0]
+    brand_signal, brand_kind = _brand_imitation(host)
+    if brand_signal:
+        signals.append(brand_signal)
+        major = major or brand_kind != "typo"
+    subdomain = host[: -len(domain)] if host.endswith(domain) and host != domain else ""
     for word in PHISHY_WORDS:
-        subdomain = host[: -len(domain)] if host.endswith(domain) and host != domain else ""
         if word in subdomain:
             signals.append(f"credential bait word '{word}' in the hostname ({subdomain.rstrip('.')})")
+            break
+        if word in name and root not in BRAND_OWNED_ROOTS:
+            signals.append(f"credential bait word '{word}' in the domain name ({root})")
             break
     if parsed.port and parsed.port not in (80, 443):
         signals.append(f"non-standard port {parsed.port}")
@@ -357,9 +590,13 @@ def _url_hygiene(url: str, domain: str) -> tuple[float, list[str]]:
     return 6.0, []
 
 
+def _redirect_hops(hops: list[Hop]) -> list[Hop]:
+    """A redirect is a hop that answered 3xx with a Location; the final 200 is not one."""
+    return [h for h in hops if h.location and 300 <= h.status < 400]
+
+
 def _redirect_findings(hops: list, home: FetchResult) -> list[Finding]:
-    # A redirect is a hop that answered 3xx with a Location; the final 200 is not one.
-    redirects = [h for h in hops if h.location and 300 <= h.status < 400]
+    redirects = _redirect_hops(hops)
     depth = len(redirects)
     evidence = " -> ".join(f"{h.url} [{h.status}]" for h in redirects) if redirects else (
         f"{home.final_url} answered directly (HTTP {home.status})"
@@ -412,6 +649,8 @@ async def scan(raw_url: str) -> Report:
     domain = registrable_domain(host)
     findings: list[Finding] = []
     meta: dict = {"tls": {}, "contact": {}, "trackers": [], "sources": []}
+    redirects = _redirect_hops(home.hops)
+    has_password = False
 
     # ---- transport -------------------------------------------------------
     tls = await tls_probe(host) if host else {"ok": False, "error": "no host"}
@@ -424,30 +663,30 @@ async def scan(raw_url: str) -> Report:
         findings.append(Finding(
             "https", "HTTPS", "transport", 8 if https else 0, 8,
             "pass" if https else "fail",
-            f"Final URL is {final_url}" + (f" after {len(home.hops)} redirect(s)" if home.hops else ""),
+            f"Final URL is {final_url}" + (f" after {len(redirects)} redirect(s)" if redirects else ""),
             "" if https else "Serve the site over HTTPS only.",
         ))
-    if tls.get("ok"):
-        days = tls.get("days_left")
-        if days is not None and days < 14:
-            status, pts = "partial", 4
-        else:
-            status, pts = "pass", 8
-        findings.append(Finding(
-            "tls", "TLS certificate", "transport", pts, 8, status,
-            f"{tls.get('version', 'TLS')} with {tls.get('cipher', 'unknown cipher')}; certificate issued by "
-            f"{tls.get('issuer') or 'unknown CA'}, valid for {days} more day(s); handshake with {tls.get('ip')}",
-            "" if status == "pass" else "Renew the certificate before it expires.",
-        ))
+    findings.append(_tls_finding(tls, host))
+
+    # ---- URL (needs no page) ---------------------------------------------
+    hygiene_pts, hygiene_signals = _url_hygiene(final_url, domain)
+    if hygiene_signals:
+        findings.append(Finding("url-hygiene", "URL hygiene", "redirects", hygiene_pts, 6,
+                                "fail" if hygiene_pts == 0 else "partial",
+                                "; ".join(hygiene_signals), "Use a clean domain name without brand or bait words."))
     else:
-        findings.append(Finding(
-            "tls", "TLS certificate", "transport", 0, 8, "unavailable",
-            f"TLS handshake to {host}:443 did not complete ({tls.get('error') or 'unknown error'})",
-        ))
+        findings.append(Finding("url-hygiene", "URL hygiene", "redirects", 6, 6, "pass",
+                                f"Final host {host} shows no IP literal, punycode, brand impersonation or bait words"))
 
     # ---- headers + page-derived checks -----------------------------------
-    if home.error or "html" not in home.content_type:
-        why = home.error or f"response content-type was {home.content_type or 'missing'}"
+    is_html = not home.error and "html" in home.content_type
+    challenge = _bot_challenge(home.body) if is_html else ""
+    meta["bot_challenge"] = challenge
+    if not is_html or challenge:
+        why = home.error or (
+            f"the site answered with a bot-check page ({challenge}) instead of its content" if challenge
+            else f"response content-type was {home.content_type or 'missing'}"
+        )
         for key, name, label, cap, why_text in SECURITY_HEADERS:
             findings.append(Finding(f"header-{key}", label, "headers", 0, cap, "unavailable",
                                     f"Headers unavailable: {why}"))
@@ -477,9 +716,8 @@ async def scan(raw_url: str) -> Report:
         pages = await crawl_site(final_url, home, home.body)
         page_by_kind: dict[str, PageRecord] = {}
         for page in pages:
-            if page.error or page.status >= 400 or len(page.text) < 120:
-                continue
-            page_by_kind.setdefault(page.kind, page)
+            if page.relevant:
+                page_by_kind.setdefault(page.kind, page)
 
         for kind, cid, label, cap in (
             ("privacy", "privacy-page", "Privacy policy", 7),
@@ -562,15 +800,7 @@ async def scan(raw_url: str) -> Report:
                 email_note = f"Emails found ({', '.join(contact['emails'][:2])}) are on free or foreign domains, not {domain}"
         findings.append(Finding("email-domain", "Email domain", "identity", email_domain_pts, 2, email_status, email_note))
 
-        hygiene_pts, hygiene_signals = _url_hygiene(final_url, domain)
-        if hygiene_signals:
-            findings.append(Finding("url-hygiene", "URL hygiene", "redirects", hygiene_pts, 6,
-                                    "fail" if hygiene_pts == 0 else "partial",
-                                    "; ".join(hygiene_signals), "Use a clean domain name without brand or bait words."))
-        else:
-            findings.append(Finding("url-hygiene", "URL hygiene", "redirects", 6, 6, "pass",
-                                    f"Final host {host} shows no IP literal, punycode, brand impersonation or bait words"))
-
+        has_password = bool(soup.find("input", attrs={"type": "password"}))
         impersonation = _impersonation(soup, host, title)
         if impersonation:
             findings.append(Finding("impersonation", "Brand impersonation", "redirects", 0, 0, "fail",
@@ -589,7 +819,7 @@ async def scan(raw_url: str) -> Report:
             findings.append(Finding("domain-age", "Domain age", "reputation", 0, 8, "unavailable", age.evidence))
         else:
             days = age.data.get("age_days", 0)
-            pts = 8 if days >= 730 else (4 if days >= 180 else 0)
+            pts = 8 if days >= 730 else (4 if days >= YOUNG_DOMAIN_DAYS else 0)
             findings.append(Finding("domain-age", "Domain age", "reputation", pts, 8,
                                     "pass" if pts == 8 else ("partial" if pts else "fail"), age.evidence,
                                     "" if pts == 8 else "Young domains carry more risk; check the operator."))
@@ -611,8 +841,14 @@ async def scan(raw_url: str) -> Report:
                                 "fail" if listed else "pass", entry.evidence,
                                 "Request removal or avoid this site." if listed else ""))
 
+    young = any(f.id == "domain-age" and f.status == "fail" for f in findings)
+    lookalike = _imitation_finding(host, has_password, young)
+    if lookalike:
+        findings.append(lookalike)
+
     # ---- score -----------------------------------------------------------
     score, confidence = compute_score(findings, home.error)
+    meta["caps"] = score_caps(findings, home.error)
 
     return Report(
         url=url,
@@ -624,7 +860,7 @@ async def scan(raw_url: str) -> Report:
         reachable=home.error is None,
         confidence=confidence,
         findings=findings,
-        redirects=[h.as_dict() for h in home.hops],
+        redirects=[h.as_dict() for h in redirects],
         pages=[p.as_dict() for p in pages],
         meta={**meta, "home": {"status": home.status, "error": home.error,
                                "resolved_ip": home.resolved_ip, "content_type": home.content_type}},
@@ -634,12 +870,13 @@ async def scan(raw_url: str) -> Report:
 
 
 def _impersonation(soup: BeautifulSoup, host: str, title: str) -> str:
-    lowered_title = title.lower()
+    claimed = FEDERATED_RE.sub(" ", title.lower())
     root = registrable_domain(host)
     for brand, official in BRAND_DOMAINS.items():
-        if brand not in lowered_title:
+        # Whole words only: "Pineapple Express" and "Purchase orders" name no brand.
+        if not re.search(rf"\b{brand}\b", claimed):
             continue
-        if root == official:
+        if root in BRAND_OWNED_ROOTS or _owns_brand_name(root, brand):
             return ""
         has_password = bool(soup.find("input", attrs={"type": "password"}))
         if has_password:
