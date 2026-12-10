@@ -454,3 +454,151 @@ def test_scan_caps_brand_label_host_only_with_a_second_signal(monkeypatch) -> No
         assert report.score <= 35
         assert [c["limit"] for c in report.meta["caps"]] == [35]
         assert any(f.id == "brand-lookalike" for f in report.findings)
+
+
+@pytest.mark.parametrize(("category", "expected"), [
+    ("transport", (2, 16)), ("headers", (5, 12)), ("content", (5, 20)),
+    ("identity", (4, 10)), ("privacy", (1, 8)), ("reputation", (5, 18)), ("redirects", (3, 16)),
+])
+def test_base_ledger_keeps_every_weight_even_if_sources_are_unavailable(monkeypatch, category, expected) -> None:
+    report = _scan(monkeypatch, _page("https://example.com/", "Example website"))
+    rows = [row for row in report.findings if row.category == category]
+    assert (len(rows), sum(row.max_points for row in rows)) == expected
+    assert len({row.id for row in report.findings}) == len(report.findings) == 25
+    assert sum(row.max_points for row in report.findings) == 100
+
+
+def test_high_weight_alone_does_not_overstate_confidence() -> None:
+    unknown = [
+        Finding(check_id, label, "reputation", 0, cap, "unavailable", "no response")
+        for _, check_id, label, cap in scanner.BLOCKLIST_CHECKS
+    ]
+    assert compute_score([*_healthy(), *unknown])[1] == "medium"
+    tls = Finding("tls", "TLS", "transport", 0, 8, "unavailable", "no handshake")
+    assert compute_score([*_healthy(), tls])[1] == "medium"
+    assert compute_score(_healthy(), "no response")[1] == "low"
+
+
+@pytest.mark.parametrize(("source", "check_id", "label", "cap"), scanner.BLOCKLIST_CHECKS)
+def test_each_confirmed_reputation_listing_overrides_other_points(source, check_id, label, cap) -> None:
+    finding = Finding(check_id, label, "reputation", 0, cap, "fail", source)
+    score, _ = compute_score([Finding("rest", "Other checks", "transport", 100 - cap, 100 - cap, "pass", ""), finding])
+    assert score == 20
+
+
+def test_verified_http_peer_evidence_should_precede_the_tls_fallback(monkeypatch) -> None:
+    home = _page("https://example.com/", "Example website")
+    home.tls = {"ok": True, "version": "TLSv1.3", "days_left": 90, "issuer": "Fixture CA", "ip": "93.184.216.34"}
+    report = _scan(monkeypatch, home)
+    row = next(row for row in report.findings if row.id == "tls")
+    assert row.status == "pass"
+    assert report.meta["tls"]["issuer"] == "Fixture CA"
+
+
+def test_missing_terminal_http_response_cannot_earn_https_or_redirect_points(monkeypatch) -> None:
+    url = "https://example.com/"
+    home = FetchResult(url, url, 0, error="Connection timed out", error_kind="timeout")
+    rows = {row.id: row for row in _scan(monkeypatch, home).findings}
+    for check in ("https", "redirect-depth", "redirect-safety"):
+        assert rows[check].status == "unavailable"
+
+
+def test_error_page_does_not_stand_in_for_requested_html(monkeypatch) -> None:
+    home = _page("https://example.com/", "Temporarily unavailable")
+    home.status = 503
+    rows = {row.id: row for row in _scan(monkeypatch, home).findings}
+    for check in ("title", "org-markup", "privacy-page", "trackers"):
+        assert rows[check].status == "unavailable"
+
+
+def test_headers_measure_observed_policy_instead_of_presence() -> None:
+    url = "https://example.com/"
+    home = FetchResult(url, url, 200, headers={
+        "strict-transport-security": "max-age=0",
+        "content-security-policy": "report-uri /csp",
+        "x-content-type-options": "garbage",
+        "referrer-policy": "strict-origin, unsafe-url",
+        "x-frame-options": "ALLOW-FROM https://other.example/",
+    })
+    assert {row.status for row in scanner._header_findings(home, True)} == {"fail"}
+    home.headers.update({
+        "strict-transport-security": "max-age=31536000; includeSubDomains",
+        "content-security-policy": "default-src 'self'; frame-ancestors 'none'",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "origin-when-cross-origin, strict-origin-when-cross-origin",
+    })
+    assert {row.status for row in scanner._header_findings(home, True)} == {"pass"}
+    insecure = scanner._header_findings(home, False)
+    assert next(row for row in insecure if row.id == "header-hsts").status == "fail"
+
+
+def test_tracker_uses_host_and_path_boundaries() -> None:
+    html = BeautifulSoup("""
+    <script src="/search?q=google-analytics.com"></script>
+    <script src="https://notdoubleclick.net/tag"></script>
+    <script src="https://example.com/facebook.com/tr"></script>
+    <script src="//cdn.google-analytics.com/collect"></script>
+    <iframe src="https://www.facebook.com/tr?pixel"></iframe>
+    <script>let tracker = 'https://cdn.hotjar.com/tag'</script>
+    """, "html.parser")
+    assert scanner._collect_trackers(html, "https://example.com/") == (
+        ["Google Analytics", "Hotjar", "Meta Pixel"], 5,
+    )
+
+
+def test_followup_stages_start_concurrently(monkeypatch) -> None:
+    async def run() -> None:
+        started = set()
+        all_started = asyncio.Event()
+
+        async def finish(name, value):
+            started.add(name)
+            if len(started) == 3:
+                all_started.set()
+            await all_started.wait()
+            return value
+
+        async def tls(host):
+            return await finish("tls", {"ok": True})
+
+        async def crawl(*args):
+            return await finish("crawler", [])
+
+        async def reputation(domain):
+            return await finish("reputation", {})
+
+        monkeypatch.setattr(scanner, "tls_probe", tls)
+        monkeypatch.setattr(scanner, "crawl_site", crawl)
+        monkeypatch.setattr(scanner.reputation, "gather_reputation", reputation)
+        home = _page("https://example.com/", "Example website")
+        result = await asyncio.wait_for(
+            scanner._gather_scan_evidence(home, home.url, "example.com", "example.com", True),
+            timeout=1,
+        )
+        assert result == ({"ok": True}, [], {})
+
+    asyncio.run(run())
+
+
+def test_long_title_uses_its_full_length_for_scoring_but_a_bounded_evidence_preview(monkeypatch):
+    html = "<html><title>" + "A" * 5000 + "</title><body>Example</body></html>"
+    url = "https://example.com/"
+    home = FetchResult(url, url, 200, body=html, content_type="text/html")
+    report = _scan(monkeypatch, home)
+    title = next(finding for finding in report.findings if finding.id == "title")
+    assert title.status == "partial"
+    assert "5000 characters" in title.evidence
+    assert len(title.evidence) < 320
+
+
+@pytest.mark.parametrize(("finding", "severity"), [
+    (Finding("tls", "TLS certificate", "transport", 0, 8, "fail", ""), "high"),
+    (Finding("impersonation", "Brand impersonation", "redirects", 0, 0, "fail", ""), "high"),
+    (Finding("blocklist-quad9", "Quad9", "reputation", 0, 2, "fail", ""), "high"),
+    (Finding("redirect-safety", "Redirect safety", "redirects", 0, 4, "fail", ""), "medium"),
+    (Finding("org-markup", "Organization markup", "identity", 0, 3, "fail", ""), "low"),
+    (Finding("trackers", "Third-party trackers", "privacy", 5, 8, "partial", ""), "low"),
+])
+def test_severity_follows_what_a_failure_risks(finding, severity) -> None:
+    # A missing markup tag must not look like a broken certificate in the UI.
+    assert scanner._severity(finding) == severity

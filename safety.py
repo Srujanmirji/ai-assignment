@@ -18,6 +18,8 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+import ssl
+import time
 import zlib
 from dataclasses import dataclass, field
 from urllib.parse import urlparse, urlsplit
@@ -42,7 +44,11 @@ BLOCKED_HOSTNAMES = {
     "instance-data",
 }
 # Addresses that must never be reached, regardless of how they were resolved.
-EXTRA_BLOCKED_NETS = [ipaddress.ip_network("100.100.100.200/32")]
+EXTRA_BLOCKED_NETS = tuple(map(ipaddress.ip_network, (
+    "100.100.100.200/32",
+    # Translation and tunnel prefixes can reach addresses outside the native IPv6 policy.
+    "64:ff9b::/96", "64:ff9b:1::/48", "2001::/32", "2002::/16",
+)))
 
 # Multi-tenant hosts where each subdomain belongs to a different customer, so the
 # tenant label is part of the registrable domain (evil.vercel.app, not vercel.app).
@@ -83,6 +89,8 @@ class FetchResult:
     resolved_ip: str = ""
     error: str | None = None
     error_kind: str = ""  # blocked | dns | network | timeout | http
+    body_bytes: bytes = b""
+    tls: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         return {
@@ -110,8 +118,11 @@ def ip_is_public(ip: str) -> bool:
         addr = ipaddress.ip_address(ip)
     except ValueError:
         return False
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
-        addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.scope_id is not None:
+            return False
+        if addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
     if any(addr in net for net in EXTRA_BLOCKED_NETS):
         return False
     return addr.is_global and not (addr.is_multicast or addr.is_reserved or addr.is_unspecified)
@@ -124,28 +135,34 @@ def validate_url(raw: str) -> str:
         raise UnsafeUrl("Empty URL")
     if len(raw) > 2048:
         raise UnsafeUrl("URL is longer than 2048 characters")
+    if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        raise UnsafeUrl("URL contains a control character")
     if not raw.lower().startswith(("http://", "https://")):
         raw = "https://" + raw
     try:
         parts = urlsplit(raw)
         wire = httpx.URL(raw)  # the parser that builds the request: reject what it rejects
-        wire.host  # decoding the IDNA host is where a bad xn-- label raises
+        wire_host = wire.host  # decoding the IDNA host is where a bad xn-- label raises
     except (ValueError, httpx.InvalidURL) as exc:  # idna errors are ValueErrors
         raise UnsafeUrl("URL could not be parsed") from exc
     if parts.scheme not in {"http", "https"}:
         raise UnsafeUrl(f"Only http and https URLs can be scanned, not {parts.scheme!r}")
-    if parts.username or parts.password:
+    if parts.username is not None or parts.password is not None or wire.userinfo:
         raise UnsafeUrl("URLs containing embedded credentials are not scanned")
     host = (parts.hostname or "").strip().rstrip(".")
-    if not host:
+    if not host or not wire_host:
         raise UnsafeUrl("URL has no hostname")
+    # Both parsers must agree on scheme and explicit port. The wire host is checked
+    # again by resolve_public_ips, immediately before connecting to its pinned address.
+    if wire.scheme != parts.scheme:
+        raise UnsafeUrl("URL has an ambiguous scheme")
     if host.lower() in BLOCKED_HOSTNAMES or host.lower().endswith((".local", ".internal", ".home.arpa")):
         raise UnsafeUrl(f"Refusing to scan internal host {host!r}")
     try:
         port = parts.port
     except ValueError as exc:
         raise UnsafeUrl("URL has an invalid port") from exc
-    if port not in ALLOWED_PORTS:
+    if port not in ALLOWED_PORTS or wire.port not in ALLOWED_PORTS:
         raise UnsafeUrl(f"Port {port} is not allowed; only 80 and 443 are scanned")
     if is_ip_literal(host) and not ip_is_public(host.strip("[]")):
         raise UnsafeUrl(f"Refusing to scan private or reserved address {host}")
@@ -214,9 +231,30 @@ def _is_redirect(response: httpx.Response) -> bool:
     return response.status_code in REDIRECT_STATUSES and bool(response.headers.get("location"))
 
 
+def verified_tls_context() -> ssl.SSLContext:
+    """Use the same trust roots for the pinned HTTP client and certificate probes."""
+    return httpx.create_ssl_context()
+
+
+def tls_details(ssl_object: ssl.SSLObject | ssl.SSLSocket, ip: str) -> dict:
+    """Read metadata from a connection established with certificate verification enabled."""
+    cert = ssl_object.getpeercert() or {}
+    issuer = dict(attribute[0] for attribute in cert.get("issuer", ()))
+    expiration = cert.get("notAfter")
+    days_left = int((ssl.cert_time_to_seconds(expiration) - time.time()) // 86400) if expiration else None
+    cipher = ssl_object.cipher()
+    return {
+        "ok": True, "error": "", "ip": ip, "version": ssl_object.version() or "",
+        "cipher": cipher[0] if cipher else "",
+        "issuer": issuer.get("organizationName") or issuer.get("commonName") or "unknown issuer",
+        "days_left": days_left,
+    }
+
+
 async def _request_once(
-    client: httpx.AsyncClient, transport: _PinnedTransport, url: str, ips: list[str], max_bytes: int
-) -> tuple[httpx.Response, str]:
+    client: httpx.AsyncClient, transport: _PinnedTransport, url: str, ips: list[str], max_bytes: int,
+    binary: bool = False,
+) -> tuple[httpx.Response, str | bytes]:
     """One hop: returns the closed response and its body (empty for redirects)."""
     candidates = sorted(ips, key=lambda ip: ":" in ip)  # IPv4 first
     for ip in candidates:
@@ -228,7 +266,13 @@ async def _request_once(
                 raise
             continue
         try:
-            body = "" if _is_redirect(response) else await _read_limited(response, max_bytes)
+            response.extensions["trust_ip"] = ip
+            stream = response.extensions.get("network_stream")
+            if stream is not None and url.startswith("https://"):
+                ssl_object = stream.get_extra_info("ssl_object")
+                if ssl_object is not None:
+                    response.extensions["trust_tls"] = tls_details(ssl_object, ip)
+            body = "" if _is_redirect(response) else await _read_limited(response, max_bytes, binary=binary)
         finally:
             await response.aclose()
         return response, body
@@ -241,6 +285,7 @@ async def safe_fetch(
     max_redirects: int = MAX_REDIRECTS,
     max_bytes: int = MAX_BYTES,
     accept: str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    binary: bool = False,
 ) -> FetchResult:
     """Fetch a URL following redirects manually, validating every hop."""
     hops: list[Hop] = []
@@ -261,7 +306,7 @@ async def safe_fetch(
     headers = {"User-Agent": USER_AGENT, "Accept": accept, "Accept-Language": "en-US,en;q=0.9",
                "Accept-Encoding": "gzip", "Connection": "close"}
     timeout = httpx.Timeout(12.0, connect=8.0)
-    transport = _PinnedTransport()
+    transport = _PinnedTransport(verify=verified_tls_context())
 
     async with httpx.AsyncClient(
         headers=headers, timeout=timeout, follow_redirects=False, transport=transport
@@ -269,7 +314,7 @@ async def safe_fetch(
         for _ in range(max_redirects + 1):
             try:
                 async with asyncio.timeout(HOP_DEADLINE):
-                    response, body = await _request_once(client, transport, current, ips, max_bytes)
+                    response, body = await _request_once(client, transport, current, ips, max_bytes, binary=binary)
             except (httpx.TimeoutException, TimeoutError) as exc:
                 result.error = f"Timed out contacting {urlparse(current).hostname}: {exc.__class__.__name__}"
                 result.error_kind = "timeout"
@@ -293,6 +338,7 @@ async def safe_fetch(
             result.headers = {k.lower(): v for k, v in response.headers.items()}
             result.content_type = response.headers.get("content-type", "")
             result.final_url = current
+            result.resolved_ip = response.extensions.get("trust_ip", result.resolved_ip)
 
             if _is_redirect(response):
                 try:
@@ -308,7 +354,11 @@ async def safe_fetch(
                 result.resolved_ip = new_ips[0]
                 continue
 
-            result.body = body
+            if isinstance(body, bytes):
+                result.body_bytes = body
+            else:
+                result.body = body
+            result.tls = response.extensions.get("trust_tls", {})
             return result
 
     result.error = "Too many redirects"
@@ -316,7 +366,7 @@ async def safe_fetch(
     return result
 
 
-async def _read_limited(response: httpx.Response, max_bytes: int) -> str:
+async def _read_limited(response: httpx.Response, max_bytes: int, *, binary: bool = False) -> str | bytes:
     """At most ``max_bytes`` off the wire and at most ``max_bytes`` after inflating.
 
     The body is read raw: httpx's own decoders inflate a whole chunk before any
@@ -325,19 +375,19 @@ async def _read_limited(response: httpx.Response, max_bytes: int) -> str:
     encoding = response.headers.get("content-encoding", "identity").strip().lower()
     if encoding not in {"", "identity", "gzip", "x-gzip", "deflate"}:
         raise httpx.DecodingError(f"Unrequested Content-Encoding {encoding!r}")
-    chunks: list[bytes] = []
-    size = 0
+    buffer = bytearray()
     async for chunk in response.aiter_raw():
-        chunks.append(chunk)
-        size += len(chunk)
-        if size >= max_bytes:
+        buffer.extend(chunk[: max_bytes - len(buffer)])
+        if len(buffer) == max_bytes:
             break
-    data = b"".join(chunks)[:max_bytes]
+    data = bytes(buffer)
     if encoding not in {"", "identity"}:
         try:
             data = zlib.decompressobj(wbits=47).decompress(data, max_bytes)  # 47: gzip or zlib header
         except zlib.error as exc:
             raise httpx.DecodingError(f"Bad {encoding} body") from exc
+    if binary:
+        return data
     charset = response.encoding or "utf-8"
     try:
         return data.decode(charset, errors="replace")

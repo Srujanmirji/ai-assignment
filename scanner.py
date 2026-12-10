@@ -25,7 +25,7 @@ import ssl
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -39,7 +39,9 @@ from safety import (
     registrable_domain,
     resolve_public_ips,
     safe_fetch,
+    tls_details,
     validate_url,
+    verified_tls_context,
 )
 
 CATEGORIES: dict[str, tuple[str, int]] = {
@@ -64,6 +66,17 @@ SECURITY_HEADERS = (
     ("xfo", "x-frame-options", "X-Frame-Options", 2,
      "Blocks clickjacking by refusing to be framed."),
 )
+BLOCKLIST_CHECKS = (
+    ("cloudflare", "blocklist-cf", "Cloudflare malware/phishing list", 4),
+    ("quad9", "blocklist-quad9", "Quad9 malware/phishing list", 2),
+    ("spamhaus", "blocklist-spamhaus", "Spamhaus DBL", 2),
+    ("surbl", "blocklist-surbl", "SURBL", 2),
+)
+REFERRER_POLICIES = {
+    "no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin",
+    "same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url",
+}
+SCRIPT_POLICY_DIRECTIVES = {"default-src", "script-src", "script-src-elem", "script-src-attr"}
 
 TRACKERS = {
     "google-analytics.com": "Google Analytics",
@@ -234,11 +247,12 @@ class Report:
 
 
 def _severity(finding: Finding) -> str:
-    if finding.max_points >= 7 and finding.status == "fail":
+    if finding.status != "fail":
+        return "low"
+    # Zero-point fails are cap triggers (impersonation, lookalikes); blocklists are verdicts on their own.
+    if finding.max_points >= 7 or finding.max_points == 0 or finding.id.startswith("blocklist-"):
         return "high"
-    if finding.status == "fail":
-        return "medium"
-    return "low"
+    return "medium" if finding.max_points >= 4 else "low"
 
 
 def _rollup(rows: list[Finding]) -> str:
@@ -274,7 +288,7 @@ def score_caps(findings: list[Finding], home_error: str | None = None) -> list[d
     caps: list[tuple[int, str]] = []
     listed = [f.label for f in findings if f.id.startswith("blocklist-") and f.status == "fail"]
     if listed:
-        caps.append((CAP_BLOCKLISTED, f"Listed as malicious by {', '.join(listed)}"))
+        caps.append((CAP_BLOCKLISTED, f"Listed by reputation sources: {', '.join(listed)}"))
     for f in findings:
         if f.status == "fail" and f.id in IMPERSONATION_FINDINGS:
             caps.append((CAP_IMPERSONATION, f"{IMPERSONATION_FINDINGS[f.id]}: {f.evidence}"))
@@ -295,7 +309,13 @@ def compute_score(findings: list[Finding], home_error: str | None = None) -> tup
     """
     available_max = _available_max(findings)
     score = min([_raw_score(findings), *(c["limit"] for c in score_caps(findings, home_error))])
-    confidence = "high" if available_max >= 80 else ("medium" if available_max >= MIN_EVIDENCE_POINTS else "low")
+    tls_unknown = any(f.id == "tls" and f.status == "unavailable" for f in findings)
+    blocklists = [f for f in findings if f.id in {row[1] for row in BLOCKLIST_CHECKS}]
+    missing_reputation = bool(blocklists) and all(f.status == "unavailable" for f in blocklists)
+    if home_error or available_max < MIN_EVIDENCE_POINTS:
+        confidence = "low"
+    else:
+        confidence = "high" if available_max >= 80 and not (tls_unknown or missing_reputation) else "medium"
     return score, confidence
 
 
@@ -317,25 +337,20 @@ async def tls_probe(host: str) -> dict:
     try:
         ips = await resolve_public_ips(host)
         info["ip"] = ips[0]
-        ctx = ssl.create_default_context()
+        ctx = verified_tls_context()
         _, writer = await asyncio.wait_for(
             asyncio.open_connection(ips[0], 443, ssl=ctx, server_hostname=host), timeout=10
         )
         try:
             sslobj = writer.get_extra_info("ssl_object")
-            info["version"] = sslobj.version() or ""
-            cipher = sslobj.cipher()
-            info["cipher"] = cipher[0] if cipher else ""
-            cert = sslobj.getpeercert() or {}
-            issuer = dict(x[0] for x in cert.get("issuer", ()))
-            info["issuer"] = issuer.get("organizationName") or issuer.get("commonName") or "unknown issuer"
-            not_after = datetime.strptime(cert["notAfter"], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=UTC)
-            info["days_left"] = (not_after - datetime.now(UTC)).days
-            info["ok"] = True
+            if sslobj is not None:
+                info.update(tls_details(sslobj, info["ip"]))
+            else:
+                info["error"] = "TLS connection did not expose its certificate"
         finally:
             writer.close()
             with contextlib.suppress(Exception):
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=1)
     except UnsafeUrl as exc:
         info["error"] = str(exc)
     except ssl.CertificateError as exc:  # expired, self-signed, wrong host, untrusted issuer
@@ -386,6 +401,43 @@ def _header_value(headers: dict[str, str], name: str) -> str:
     return value if len(value) <= 220 else value[:217] + "..."
 
 
+def _header_findings(home: FetchResult, https: bool) -> list[Finding]:
+    csp = home.headers.get("content-security-policy", "")
+    directives = [
+        (parts[0], parts[1:])
+        for directive in re.split(r"[;,]", csp.lower())
+        if (parts := directive.split())
+    ]
+    script_policy = any(name in SCRIPT_POLICY_DIRECTIVES and "*" not in values for name, values in directives)
+    frame_policy = any(name == "frame-ancestors" and values and "*" not in values and
+                       "http:" not in values and "https:" not in values for name, values in directives)
+    values = {key: home.headers.get(header, "").strip() for key, header, *_ in SECURITY_HEADERS}
+    ages = re.findall(r'(?:^|;)\s*max-age\s*=\s*"?([0-9]+)"?\s*(?=;|$)', values["hsts"].lower())
+    referrer = [part.strip() for part in values["referrer"].lower().split(",")]
+    recognized = [policy for policy in referrer if policy in REFERRER_POLICIES]
+    protections = {
+        "hsts": https and len(ages) == 1 and bool(ages[0].strip("0")),
+        "csp": script_policy,
+        "xcto": values["xcto"].lower() == "nosniff",
+        "referrer": bool(recognized) and recognized[-1] != "unsafe-url",
+        "xfo": frame_policy or values["xfo"].lower() in {"deny", "sameorigin"},
+    }
+    findings = []
+    for key, header, label, cap, meaning in SECURITY_HEADERS:
+        value = _header_value(home.headers, header)
+        if protections[key]:
+            evidence = f"{header}: {value}"
+            if key == "xfo" and frame_policy:
+                evidence = "Enforcing Content-Security-Policy frame-ancestors directive"
+            findings.append(Finding(f"header-{key}", label, "headers", cap, cap, "pass", evidence))
+        else:
+            observed = f"{header}: {value!r} did not establish the checked protection" if value else f"{header} absent"
+            findings.append(Finding(f"header-{key}", label, "headers", 0, cap, "fail",
+                                    f"{observed} on {home.final_url} ({meaning})",
+                                    f"Configure an effective {label} policy."))
+    return findings
+
+
 def _meta_description(soup: BeautifulSoup) -> str:
     for attrs in ({"name": "description"}, {"property": "og:description"}):
         tag = soup.find("meta", attrs=attrs)
@@ -395,17 +447,28 @@ def _meta_description(soup: BeautifulSoup) -> str:
 
 
 def _collect_trackers(soup: BeautifulSoup, base_url: str) -> tuple[list[str], int]:
-    sources: list[str] = []
-    for script in soup.find_all("script", src=True):
-        sources.append(script["src"].lower())
-    for iframe in soup.find_all("iframe", src=True):
-        sources.append(iframe["src"].lower())
-    inline = " ".join(s.get_text()[:4000] for s in soup.find_all("script", src=False)).lower()
+    sources = [tag["src"] for tag in soup.find_all(("script", "iframe"), src=True)]
+    inline = [
+        url for script in soup.find_all("script", src=False)
+        for url in re.findall(r"""['"]((?:https?:)?//[^'"\s]+)['"]""", script.get_text()[:4000])
+    ]
+    base_host = urlparse(base_url).hostname
     vendors: set[str] = set()
-    for needle, vendor in TRACKERS.items():
-        hay = sources if "/" in needle else [*sources, inline]
-        if any(needle in src for src in hay) or (needle in inline and needle not in {"google-analytics.com", "hotjar.com"}):
-            vendors.add(vendor)
+    for source in [*sources, *inline]:
+        try:
+            parsed = urlparse(urljoin(base_url, source))
+            host = (parsed.hostname or "").rstrip(".")
+        except ValueError:
+            continue
+        if parsed.scheme not in {"http", "https"} or host == base_host:
+            continue
+        for signature, vendor in TRACKERS.items():
+            tracker_host, _, tracker_path = signature.partition("/")
+            if host != tracker_host and not host.endswith("." + tracker_host):
+                continue
+            path = "/" + tracker_path
+            if not tracker_path or parsed.path.rstrip("/") == path or parsed.path.startswith(path + "/"):
+                vendors.add(vendor)
     return sorted(vendors), len(sources)
 
 
@@ -596,6 +659,11 @@ def _redirect_hops(hops: list[Hop]) -> list[Hop]:
 
 
 def _redirect_findings(hops: list, home: FetchResult) -> list[Finding]:
+    if home.error and not hops:
+        return [
+            Finding("redirect-depth", "Redirect depth", "redirects", 0, 6, "unavailable", home.error),
+            Finding("redirect-safety", "Redirect safety", "redirects", 0, 4, "unavailable", home.error),
+        ]
     redirects = _redirect_hops(hops)
     depth = len(redirects)
     evidence = " -> ".join(f"{h.url} [{h.status}]" for h in redirects) if redirects else (
@@ -637,6 +705,17 @@ def _redirect_findings(hops: list, home: FetchResult) -> list[Finding]:
     return [depth_finding, safety]
 
 
+async def _gather_scan_evidence(
+    home: FetchResult, final_url: str, host: str, domain: str, crawl: bool,
+) -> tuple[dict, list[PageRecord], dict[str, reputation.ReputationResult]]:
+    async with asyncio.TaskGroup() as tasks:
+        tls_task = tasks.create_task(tls_probe(host)) if host and not home.tls else None
+        pages_task = tasks.create_task(crawl_site(final_url, home, home.body)) if crawl else None
+        reputation_task = tasks.create_task(reputation.gather_reputation(domain)) if domain else None
+    tls = tls_task.result() if tls_task else home.tls or {"ok": False, "error": "no host"}
+    return tls, pages_task.result() if pages_task else [], reputation_task.result() if reputation_task else {}
+
+
 async def scan(raw_url: str) -> Report:
     started = time.perf_counter()
     url = validate_url(raw_url)
@@ -651,14 +730,20 @@ async def scan(raw_url: str) -> Report:
     meta: dict = {"tls": {}, "contact": {}, "trackers": [], "sources": []}
     redirects = _redirect_hops(home.hops)
     has_password = False
+    is_html = not home.error and "html" in home.content_type
+    challenge = _bot_challenge(home.body) if is_html else ""
+    readable_page = is_html and not challenge and 200 <= home.status < 300
+    tls, pages, reputation_data = await _gather_scan_evidence(home, final_url, host, domain, readable_page)
 
     # ---- transport -------------------------------------------------------
-    tls = await tls_probe(host) if host else {"ok": False, "error": "no host"}
     meta["tls"] = tls
     https = final_url.startswith("https://")
-    if home.error and home.error_kind in {"timeout", "network", "dns"} and not https:
+    if home.error and not home.status and not tls.get("rejected"):
         findings.append(Finding("https", "HTTPS", "transport", 0, 8, "unavailable",
                                 f"Could not confirm the scheme: {home.error}"))
+    elif home.error and not home.status and tls.get("rejected") and https:
+        findings.append(Finding("https", "HTTPS", "transport", 0, 8, "fail",
+                                "HTTPS did not complete with a trusted certificate."))
     else:
         findings.append(Finding(
             "https", "HTTPS", "transport", 8 if https else 0, 8,
@@ -679,41 +764,33 @@ async def scan(raw_url: str) -> Report:
                                 f"Final host {host} shows no IP literal, punycode, brand impersonation or bait words"))
 
     # ---- headers + page-derived checks -----------------------------------
-    is_html = not home.error and "html" in home.content_type
-    challenge = _bot_challenge(home.body) if is_html else ""
     meta["bot_challenge"] = challenge
-    if not is_html or challenge:
+    if not readable_page:
         why = home.error or (
             f"the site answered with a bot-check page ({challenge}) instead of its content" if challenge
+            else f"the site returned HTTP {home.status} for this page" if home.status >= 400
             else f"response content-type was {home.content_type or 'missing'}"
         )
-        for key, name, label, cap, why_text in SECURITY_HEADERS:
-            findings.append(Finding(f"header-{key}", label, "headers", 0, cap, "unavailable",
-                                    f"Headers unavailable: {why}"))
+        if not home.error and not challenge and 200 <= home.status < 300:
+            findings.extend(_header_findings(home, https))
+        else:
+            for key, _, label, cap, _ in SECURITY_HEADERS:
+                findings.append(Finding(f"header-{key}", label, "headers", 0, cap, "unavailable",
+                                        f"Headers unavailable: {why}"))
         for cid, label, cap in (("privacy-page", "Privacy policy", 7), ("terms-page", "Terms of service", 5),
                                  ("about-page", "About page", 3), ("contact-page", "Contact page", 3),
                                  ("contact-details", "Contact details", 2)):
             findings.append(Finding(cid, label, "content", 0, cap, "unavailable", f"Crawl skipped: {why}"))
         for cid, label, cap in (("title", "Page title", 3), ("description", "Meta description", 2),
-                                ("org-markup", "Organisation markup", 3), ("email-domain", "Email domain", 2)):
+                                ("org-markup", "Organization markup", 3), ("email-domain", "Email domain", 2)):
             findings.append(Finding(cid, label, "identity", 0, cap, "unavailable", f"No HTML to inspect: {why}"))
         findings.append(Finding("trackers", "Third-party trackers", "privacy", 0, 8, "unavailable", f"No HTML to inspect: {why}"))
-        pages: list[PageRecord] = []
     else:
         soup = BeautifulSoup(home.body, "html.parser")
-        for key, header, label, cap, meaning in SECURITY_HEADERS:
-            value = _header_value(home.headers, header)
-            if value:
-                findings.append(Finding(f"header-{key}", label, "headers", cap, cap, "pass",
-                                        f"{header}: {value}"))
-            else:
-                findings.append(Finding(f"header-{key}", label, "headers", 0, cap, "fail",
-                                        f"{header} absent from the response headers of {final_url} ({meaning})",
-                                        f"Send the {label} header."))
+        findings.extend(_header_findings(home, https))
 
         description = _meta_description(soup)
         title = soup.title.get_text(strip=True) if soup.title else ""
-        pages = await crawl_site(final_url, home, home.body)
         page_by_kind: dict[str, PageRecord] = {}
         for page in pages:
             if page.relevant:
@@ -774,15 +851,17 @@ async def scan(raw_url: str) -> Report:
                                     "Reduce third-party tracking."))
 
         title_status = "pass" if 3 <= len(title) <= 120 else ("partial" if title else "fail")
+        title_preview = title[:240] + ("…" if len(title) > 240 else "")
         findings.append(Finding("title", "Page title", "identity", {"pass": 3, "partial": 1.5, "fail": 0}[title_status], 3,
-                                title_status, f"<title> is {title!r}" if title else "No <title> element"))
+                                title_status, f"<title> is {title_preview!r} ({len(title)} characters)"
+                                if title else "No <title> element"))
         findings.append(Finding("description", "Meta description", "identity", 2 if description else 0, 2,
                                 "pass" if description else "fail",
                                 f"<meta name=description> is {description[:160]!r}" if description else
                                 "No meta description or og:description"))
 
         org = _has_org_markup(soup)
-        findings.append(Finding("org-markup", "Organisation markup", "identity", 3 if org else 0, 3,
+        findings.append(Finding("org-markup", "Organization markup", "identity", 3 if org else 0, 3,
                                 "pass" if org else "fail",
                                 org or "No schema.org Organization/LocalBusiness JSON-LD on the homepage",
                                 "Add Organization JSON-LD with legal name and address."))
@@ -810,25 +889,19 @@ async def scan(raw_url: str) -> Report:
     findings.extend(_redirect_findings(home.hops, home))
 
     # ---- reputation ------------------------------------------------------
-    reputation_data = await reputation.gather_reputation(domain) if domain else {}
     meta["reputation"] = {k: {"available": v.available, "summary": v.summary, "evidence": v.evidence, "data": v.data}
                           for k, v in reputation_data.items()}
     age = reputation_data.get("age")
-    if age is not None:
-        if not age.available:
-            findings.append(Finding("domain-age", "Domain age", "reputation", 0, 8, "unavailable", age.evidence))
-        else:
-            days = age.data.get("age_days", 0)
-            pts = 8 if days >= 730 else (4 if days >= YOUNG_DOMAIN_DAYS else 0)
-            findings.append(Finding("domain-age", "Domain age", "reputation", pts, 8,
-                                    "pass" if pts == 8 else ("partial" if pts else "fail"), age.evidence,
-                                    "" if pts == 8 else "Young domains carry more risk; check the operator."))
-    for key, cid, label, cap in (
-        ("cloudflare", "blocklist-cf", "Cloudflare malware/phishing list", 4),
-        ("quad9", "blocklist-quad9", "Quad9 malware/phishing list", 2),
-        ("spamhaus", "blocklist-spamhaus", "Spamhaus DBL", 2),
-        ("surbl", "blocklist-surbl", "SURBL", 2),
-    ):
+    days = age.data.get("age_days") if age is not None and age.available else None
+    if type(days) is not int or days < 0:
+        findings.append(Finding("domain-age", "Domain age", "reputation", 0, 8, "unavailable",
+                                age.evidence if age else "Domain age lookup did not run"))
+    else:
+        pts = 8 if days >= 730 else (4 if days >= YOUNG_DOMAIN_DAYS else 0)
+        findings.append(Finding("domain-age", "Domain age", "reputation", pts, 8,
+                                "pass" if pts == 8 else ("partial" if pts else "fail"), age.evidence,
+                                "" if pts == 8 else "Young domains carry more risk; check the operator."))
+    for key, cid, label, cap in BLOCKLIST_CHECKS:
         entry = reputation_data.get(key)
         if entry is None:
             findings.append(Finding(cid, label, "reputation", 0, cap, "unavailable", "Source did not run"))
@@ -836,7 +909,11 @@ async def scan(raw_url: str) -> Report:
         if not entry.available:
             findings.append(Finding(cid, label, "reputation", 0, cap, "unavailable", entry.evidence))
             continue
-        listed = bool(entry.data.get("listed"))
+        listed = entry.data.get("listed")
+        if not isinstance(listed, bool):
+            findings.append(Finding(cid, label, "reputation", 0, cap, "unavailable",
+                                    "Reputation source did not return a conclusive verdict"))
+            continue
         findings.append(Finding(cid, label, "reputation", 0 if listed else cap, cap,
                                 "fail" if listed else "pass", entry.evidence,
                                 "Request removal or avoid this site." if listed else ""))

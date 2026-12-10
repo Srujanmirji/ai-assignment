@@ -344,3 +344,53 @@ def test_trailing_dot_host_is_fetched_under_its_plain_name(monkeypatch) -> None:
     (result,), heads, *_ = _serve(monkeypatch, respond, ["a.invalid.:{port}/a"])
     assert result.body == "ok"
     assert [_header(h, "host").split(":")[0] for h in heads] == ["a.invalid", "b.invalid"]
+
+
+@pytest.mark.parametrize("address", ["64:ff9b::1", "64:ff9b:1::1", "2002::1", "2001::1", "2606:4700::1111%en0"])
+def test_only_native_unscoped_ipv6_is_eligible_for_egress(address: str) -> None:
+    assert not ip_is_public(address)
+    assert ip_is_public("2606:4700::1111")
+
+
+@pytest.mark.parametrize("value", ["https://@example.com/", "https://example.com/a\nb"])
+def test_validator_refuses_userinfo_and_embedded_control_characters(value: str) -> None:
+    with pytest.raises(UnsafeUrl):
+        validate_url(value)
+
+
+def test_https_records_verified_peer_before_response_stream_closes(monkeypatch) -> None:
+    import httpx
+
+    class Peer:
+        def getpeercert(self):
+            return {"notAfter": "Jan  1 00:00:00 2099 GMT", "issuer": ((("organizationName", "Fixture CA"),),)}
+
+        def version(self):
+            return "TLSv1.3"
+
+        def cipher(self):
+            return ("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256)
+
+    class Stream:
+        def get_extra_info(self, name):
+            assert name == "ssl_object"
+            return Peer()
+
+    async def addresses(host):
+        return ["93.184.216.34"]
+
+    async def send(self, request):
+        if request.url.path == "/change":
+            return httpx.Response(302, headers={"Location": "http://example.com/"}, extensions={"network_stream": Stream()})
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"), extensions={"network_stream": Stream()})
+
+    monkeypatch.setattr(safety, "resolve_public_ips", addresses)
+    monkeypatch.setattr(safety._PinnedTransport, "handle_async_request", send)
+    result = asyncio.run(safe_fetch("https://example.com/"))
+    assert result.tls["version"] == "TLSv1.3"
+    assert result.tls["issuer"] == "Fixture CA"
+    assert result.tls["days_left"] > 0
+    assert result.tls["ip"] == result.resolved_ip
+    downgraded = asyncio.run(safe_fetch("https://example.com/change"))
+    assert downgraded.final_url == "http://example.com/"
+    assert downgraded.tls == {}

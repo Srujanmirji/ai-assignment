@@ -172,3 +172,12 @@ def test_discover_links_ignores_teaser_sentences_and_keeps_the_best_match() -> N
     found = discover_links("https://acme.com/", html, "acme.com")
     assert found["contact"] == "https://acme.com/about/help/"
     assert found["terms"] == "https://acme.com/terms-and-conditions"
+
+
+def test_public_page_record_bounds_title_evidence_without_changing_relevance_input():
+    from crawler import PageRecord
+
+    original = "Policy " * 200
+    page = PageRecord(url="https://example.com/privacy", kind="privacy", status=200, title=original)
+    assert page.title == original
+    assert page.as_dict()["title"] == original[:240] + "…"

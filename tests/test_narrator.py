@@ -1,5 +1,6 @@
 import pytest
 
+import narrator
 from narrator import ChatSession, _looks_like_url, extract_url
 from scanner import Finding, Report, compute_score, grade_for, score_caps
 
@@ -114,23 +115,24 @@ def test_routing_after_scan(report: Report, message: str, expected: str | None) 
 
 
 @pytest.mark.parametrize(
-    ("message", "fragment"),
+    ("message", "fragment", "intent"),
     [
-        ("What do you check?", "Send a domain to scan it"),
-        ("help", "Send a domain to scan it"),
-        ("hi", "Ready."),
-        ("thanks!", "Ready."),
+        # help is labelled so the app answers it instantly instead of asking the AI analyst
+        ("What do you check?", "Send a domain to scan it", "help"),
+        ("help", "Send a domain to scan it", "help"),
+        ("hi", "Ready.", "chat"),
+        ("thanks!", "Ready.", "chat"),
         # "hi" inside "this"/"which" is not a greeting
-        ("this is odd", "I can explain the scan"),
-        ("which one", "I can explain the scan"),
+        ("this is odd", "I can explain the scan", "chat"),
+        ("which one", "I can explain the scan", "chat"),
     ],
 )
-def test_help_and_small_talk_after_scan(report: Report, message: str, fragment: str) -> None:
+def test_help_and_small_talk_after_scan(report: Report, message: str, fragment: str, intent: str) -> None:
     session = ChatSession()
     session.format_scan(report)
     reply = session.handle(message)
     assert reply is not None, message
-    assert reply.intent == "chat", message
+    assert reply.intent == intent, message
     assert fragment in reply.text, message
 
 
@@ -152,6 +154,7 @@ def test_extract_url(message: str, expected: str | None) -> None:
 def test_scan_request_before_first_scan() -> None:
     session = ChatSession()
     assert session.handle("Scan example.com") is None
+    assert session.handle("Could you scan example.com for me?") is None
     reply = session.handle("What do you check?")
     assert reply is not None and "Send a domain to scan it" in reply.text
     reply = session.handle("is it safe?")
@@ -209,3 +212,103 @@ def test_words_inside_an_email_address_do_not_pick_the_intent(report: Report, me
     session.format_scan(report)
     reply = session.handle(message)
     assert reply is not None and reply.intent == "contact", message
+
+
+def test_history_is_bounded_and_reset_by_a_new_report(report: Report) -> None:
+    session = ChatSession()
+    session.set_report(report)
+    for i in range(30):
+        session.remember(f"q{i}", f"a{i}")
+    assert len(session.history) == narrator.HISTORY_LIMIT
+    assert session.history[-1] == ("q29", "a29")
+    session.format_scan(report)
+    assert session.history == []
+
+
+@pytest.mark.parametrize(
+    ("question", "intent", "evidence"),
+    [
+        ("Why this scroe?", "explain", "Content-Security-Policy"),
+        ("Which heders did you check?", "headers", "Strict-Transport-Security"),
+        ("Is the HTTPS certifcate valid?", "transport", "TLSv1.3"),
+        ("What's the confidance of this scan?", "coverage", "RDAP did not answer"),
+        ("Why was the domain age unavalable?", "reputation", "RDAP did not answer"),
+        ("Can I trust example.com?", "verdict", "Too few checks returned evidence"),
+    ],
+)
+def test_natural_language_and_topic_typos(report: Report, question: str, intent: str, evidence: str) -> None:
+    session = ChatSession()
+    session.set_report(report)
+
+    reply = session.handle(question)
+
+    assert reply is not None and reply.intent == intent
+    assert evidence in reply.text
+
+
+def test_short_follow_up_uses_latest_topic_and_reset_forgets_it(report: Report) -> None:
+    session = ChatSession()
+    session.set_report(report)
+    assert session.handle("headers").intent == "headers"
+    follow_up = session.handle("What does that mean?")
+    assert follow_up.intent == "headers" and "tell browsers how to handle" in follow_up.text
+    session.handle("certificate")
+    assert session.handle("Explain that in plain English.").intent == "transport"
+    session.clear_history()
+    assert session.handle("What does that mean?").intent == "chat"
+    session.handle("headers")
+    session.set_report(report)
+    assert session.handle("What does that mean?").intent == "chat"
+
+
+@pytest.mark.parametrize("question", [
+    "I write node.js programs",
+    "Compare example.com and other.example",
+    "What did the redirect from other.example do?",
+    "Is store.example.com the same company?",
+])
+def test_incidental_or_ambiguous_domains_do_not_start_a_scan(report: Report, question: str) -> None:
+    session = ChatSession()
+    assert session.handle(question) is not None
+    session.set_report(report)
+    reply = session.handle(question)
+    assert reply is not None and not reply.allow_analysis
+    assert session.report is report
+
+
+@pytest.mark.parametrize("other", ["store.example.com", "https://example.com/checkout", "http://example.com/"])
+def test_verdict_for_an_unscanned_target_requests_its_own_scan(report: Report, other: str) -> None:
+    session = ChatSession()
+    session.set_report(report)
+
+    assert session.handle(f"Is {other} safe?") is None
+
+
+def test_confirmed_listing_disables_optional_interpretation_even_if_score_is_high(report: Report) -> None:
+    report.score, report.grade = 97, "A"
+    report.findings += [Finding("blocklist-cf", "One reputation provider", "reputation", 0, 4, "fail", "Listed")]
+    session = ChatSession()
+    summary = session.format_scan(report)
+
+    verdict = session.handle("Is it safe?")
+
+    assert "flagged this site" in summary
+    assert verdict is not None and not verdict.allow_analysis
+    assert "At scan time it was flagged" in verdict.text
+    assert not session.handle("What does the reputation show?").allow_analysis
+
+
+def test_unavailable_evidence_does_not_become_a_pass_or_failure(report: Report) -> None:
+    report.findings = [Finding("https", "HTTPS", "transport", 0, 8, "unavailable", "No response")]
+    report.pages = []
+    report.reachable, report.score, report.grade, report.confidence = False, 0, "F", "low"
+    session = ChatSession()
+    session.set_report(report)
+
+    assert "No scored checks returned evidence" in session.handle("why the score").text
+    assert "could not be verified" in session.handle("what failed?").text
+    assert "No redirect hops were recorded" in session.handle("redirects").text
+    assert "answered directly" not in session.handle("redirects").text
+    assert "No sub-pages were crawled" in session.handle("which pages?").text
+    assert "(N/A)" in session.handle("show the evidence").text
+    assert "0/8" not in session.handle("show the evidence").text

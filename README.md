@@ -1,25 +1,39 @@
 # AI Website Trust Analyzer Chatbot
 
-An evidence-first trust scanner for public websites, with a React dashboard and a chat analyst that needs no LLM and no API keys.
+An evidence-first trust scanner for public websites, with a React dashboard and a rule-based assistant. The scanner and default assistant need no API keys.
 
 Enter a domain and it inspects transport and TLS, security headers, crawled policy and contact pages, keyless reputation sources, the redirect chain, and URL-level impersonation signals. Every finding carries the evidence it was based on, and checks that could not run are reported as unavailable and excluded from the score instead of being counted against the site.
 
 ## Run
 
 ```bash
-pip install -r requirements.txt
+python3 -m pip install --require-hashes -r requirements.lock
 python3 -m uvicorn app:app --reload --port 8000
 ```
 
 Open http://localhost:8000
 
+The AI chat analyst runs on Groq and is optional. To turn it on, create a key at https://console.groq.com/keys and set it before starting the server:
+
+```bash
+export GROQ_API_KEY=your-key
+```
+
+Or put `GROQ_API_KEY=your-key` in a `.env` file (git ignores it) and start the server with `python3 -m uvicorn app:app --env-file .env --port 8000`.
+
+Without the key nothing leaves your machine and chat answers come from the built-in rules. With it, eligible questions and their scan evidence are sent to Groq. `GROQ_MODEL` picks a different Groq model (default `openai/gpt-oss-120b`). See [deployment guidance](DEPLOYMENT.md).
+
 The React dashboard is prebuilt into `static/dist`. To rebuild it:
 
 ```bash
-cd frontend && npm install && npm run build
+cd frontend && npm ci && npm run build
 ```
 
-For frontend hot reload, run `npm run dev` in `frontend`; it proxies `/api` to port 8000.
+For frontend hot reload, run `npm run dev` in `frontend`. It proxies API requests and documentation to port 8000.
+
+The dashboard keeps up to 50 completed scans for 30 days in the current browser and prunes expired records when history is read. Open or rescan them from Scan History, download the full JSON evidence from Reports, or clear saved scans in Settings. The assistant uses an in-memory scan session, which expires after one hour. If that session expires, rescan to restore the assistant context.
+
+The decorative globe uses Natural Earth land geometry distributed by World Atlas. It falls back to a static view when reduced motion is requested or WebGL is unavailable.
 
 ## Architecture
 
@@ -77,6 +91,8 @@ RDAP via `rdap.org` for registration age and registrar; Cloudflare `1.1.1.2` and
 ## Chat
 
 Send a domain to scan, then ask: `why the score`, `issues`, `headers`, `trackers`, `redirects`, `reputation`, `contact`, `policies`, `which pages`, `evidence` or `is it safe?`. Scans started from the dashboard seed the chat session, so follow-up questions answer from the report on screen.
+
+With `GROQ_API_KEY` set, eligible questions go to Groq (`openai/gpt-oss-120b`, low reasoning effort) along with the scan report as JSON. The model explains the report but does not score: the score, grade and caps always come from the deterministic scanner, the prompt tells it to treat text taken from the scanned site as untrusted data, and an answer that states a different score or grade, or promises the site is safe, is discarded. Answers written by the model are marked `AI analyst` in the chat. If the call fails, times out, is filtered or is cut off, that question gets the rule-based answer. Help text and the scan summary are always rule-based.
 
 ## Tests
 

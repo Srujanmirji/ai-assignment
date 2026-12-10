@@ -1,30 +1,33 @@
 import type { ChatReply, Report } from "./types";
 
-async function readError(res: Response): Promise<string> {
+async function readError(response: Response): Promise<string> {
   try {
-    const body = await res.json();
-    return body.error || body.detail || `Request failed (${res.status})`;
+    const body = await response.json();
+    return body.error || (typeof body.detail === "string" ? body.detail : `Request failed (${response.status})`);
   } catch {
-    return `Request failed (${res.status})`;
+    return `Request failed (${response.status})`;
   }
 }
 
-export async function scanUrl(url: string, sessionId?: string): Promise<Report> {
-  const res = await fetch("/api/scan", {
+async function post<T>(path: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url, session_id: sessionId }),
+    body: JSON.stringify(body),
+    signal,
   });
-  if (!res.ok) throw new Error(await readError(res));
-  return (await res.json()) as Report;
+  if (!response.ok) throw new Error(await readError(response));
+  return (response.status === 204 ? undefined : await response.json()) as T;
 }
 
-export async function sendChat(sessionId: string, message: string): Promise<ChatReply> {
-  const res = await fetch("/api/chat", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ session_id: sessionId, message }),
-  });
-  if (!res.ok) throw new Error(await readError(res));
-  return (await res.json()) as ChatReply;
+export function scanUrl(url: string, sessionId: string, signal?: AbortSignal) {
+  return post<Report>("/api/scan", { url, session_id: sessionId }, signal);
+}
+
+export function sendChat(sessionId: string, message: string, nextSessionId: string, scannedAt?: string) {
+  return post<ChatReply>("/api/chat", { session_id: sessionId, message, scanned_at: scannedAt, next_scan_session_id: nextSessionId });
+}
+
+export function resetChat(sessionId: string) {
+  return post<void>("/api/chat/reset", { session_id: sessionId });
 }

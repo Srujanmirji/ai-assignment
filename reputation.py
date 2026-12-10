@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -20,25 +21,31 @@ import dns.asyncresolver
 import dns.exception
 import dns.resolver
 
-from safety import FetchResult, registrable_domain, safe_fetch
+from safety import FetchResult, is_ip_literal, registrable_domain, safe_fetch
 
 CLOUDFLARE_FAMILIES = "1.1.1.2"
 QUAD9 = "9.9.9.9"
 PUBLIC_RESOLVER = "8.8.8.8"
 CACHE_TTL = 3600
+CACHE_SIZE = 512
 
-_cache: dict[str, tuple[float, object]] = {}
+_cache: OrderedDict[str, tuple[float, ReputationResult]] = OrderedDict()
 
 
-def _cache_get(key: str):
+def _cache_get(key: str) -> ReputationResult | None:
     hit = _cache.get(key)
-    if hit and time.time() - hit[0] < CACHE_TTL:
+    if hit and time.monotonic() - hit[0] < CACHE_TTL:
+        _cache.move_to_end(key)
         return hit[1]
+    _cache.pop(key, None)
     return None
 
 
-def _cache_put(key: str, value: object) -> None:
-    _cache[key] = (time.time(), value)
+def _cache_put(key: str, value: ReputationResult) -> None:
+    _cache[key] = (time.monotonic(), value)
+    _cache.move_to_end(key)
+    if len(_cache) > CACHE_SIZE:
+        _cache.popitem(last=False)
 
 
 @dataclass
@@ -62,7 +69,7 @@ async def domain_age(domain: str) -> ReputationResult:
     domain = registrable_domain(domain)
     cached = _cache_get(f"age:{domain}")
     if cached:
-        return cached  # type: ignore[return-value]
+        return cached
 
     rdap_url = f"https://rdap.org/domain/{domain}"
     try:
@@ -70,28 +77,29 @@ async def domain_age(domain: str) -> ReputationResult:
     except Exception as exc:  # noqa: BLE001
         return ReputationResult(False, "Domain age unavailable", f"RDAP lookup failed: {exc.__class__.__name__}")
 
-    if fetched.error or fetched.status >= 400:
-        result = ReputationResult(
+    if fetched.error or not 200 <= fetched.status < 300:
+        return ReputationResult(
             False,
             "Domain age unavailable",
             f"RDAP returned no record for {domain} (HTTP {fetched.status or 'n/a'})"
             + (f": {fetched.error}" if fetched.error else ""),
             {"source": rdap_url},
         )
-        _cache_put(f"age:{domain}", result)
-        return result
 
     try:
         payload = json.loads(fetched.body)
     except json.JSONDecodeError:
         return ReputationResult(False, "Domain age unavailable", "RDAP response was not valid JSON")
 
-    registered = None
-    for event in payload.get("events", []):
-        if event.get("eventAction") == "registration":
-            registered = event.get("eventDate")
-            break
-    if not registered:
+    if not isinstance(payload, dict):
+        return ReputationResult(False, "Domain age unavailable", "RDAP response was not a domain object")
+    events = payload.get("events")
+    registered = next(
+        (event.get("eventDate") for event in events
+         if isinstance(event, dict) and event.get("eventAction") == "registration"),
+        None,
+    ) if isinstance(events, list) else None
+    if not isinstance(registered, str) or not registered:
         return ReputationResult(False, "Domain age unavailable", f"No registration event in the RDAP record for {domain}")
 
     try:
@@ -99,15 +107,24 @@ async def domain_age(domain: str) -> ReputationResult:
     except ValueError:
         return ReputationResult(False, "Domain age unavailable", f"Unreadable registration date {registered!r}")
 
-    age_days = max(0, (datetime.now(UTC) - created).days)
+    now = datetime.now(UTC)
+    if created.tzinfo is None or created > now:
+        return ReputationResult(False, "Domain age unavailable", "RDAP registration date lacks a usable timestamp")
+    age_days = (now - created).days
     registrar = ""
-    for entity in payload.get("entities", []):
-        if "registrar" in entity.get("roles", []):
-            vcard = entity.get("vcardArray") or [None, []]
-            for item in vcard[1] if len(vcard) > 1 else []:
-                if item and item[0] == "fn":
-                    registrar = item[3]
-                    break
+    entities = payload.get("entities")
+    for entity in entities if isinstance(entities, list) else []:
+        if not isinstance(entity, dict) or not isinstance(entity.get("roles"), list) or "registrar" not in entity["roles"]:
+            continue
+        vcard = entity.get("vcardArray")
+        if not isinstance(vcard, list) or len(vcard) < 2 or not isinstance(vcard[1], list):
+            continue
+        for item in vcard[1]:
+            if isinstance(item, list) and len(item) > 3 and item[0] == "fn" and isinstance(item[3], str):
+                registrar = item[3][:160]
+                break
+        if registrar:
+            break
     evidence = (
         f"Registered {created.date().isoformat()} ({age_days:,} days ago)"
         + (f" via {registrar}" if registrar else "")
@@ -124,32 +141,38 @@ async def domain_age(domain: str) -> ReputationResult:
 
 
 async def _dns_answers(name: str, nameserver: str) -> tuple[list[str], str]:
-    """Return (answers, state) where state is 'listed', 'clean' or 'unavailable'."""
+    """Return addresses and distinguish nonexistent names, empty A records and resolver failures."""
     try:
         response = await _resolver(nameserver).resolve(name, "A")
         return sorted({r.to_text() for r in response}), "answers"
-    except dns.resolver.NXDOMAIN:
-        return [], "clean"
+    except dns.resolver.NXDOMAIN as exc:
+        responses = exc.responses()
+        if nameserver == QUAD9 and len(responses) == 1 and not next(iter(responses.values())).authority:
+            return [], "quad9-blocked"
+        return [], "nxdomain"
     except dns.resolver.NoAnswer:
-        return [], "clean"
+        return [], "nodata"
     except (dns.resolver.NoNameservers, dns.exception.Timeout, dns.resolver.LifetimeTimeout, OSError):
         return [], "unavailable"
 
 
-def _listing_from(answers: list[str], unavailable_prefixes: tuple[str, ...] = ()) -> str:
-    for ip in answers:
-        if any(ip.startswith(prefix) for prefix in unavailable_prefixes):
-            return "unavailable"
-        if ip.startswith("127.0.0.") and ip != "127.0.0.0":
-            return "listed"
-    return "clean"
+def _listing_from(answers: list[str], state: str, valid_codes: set[str]) -> str:
+    if state == "nxdomain":
+        return "clean"
+    if state == "answers" and valid_codes.intersection(answers):
+        return "listed"
+    return "unavailable"
+
+
+SPAMHAUS_CODES = {f"127.0.1.{part}" for part in (*range(2, 100), *range(102, 200))}
+SURBL_CODES = {f"127.0.0.{part}" for part in range(2, 255)}
 
 
 async def cloudflare_blocklist(domain: str) -> ReputationResult:
     """Cloudflare 1.1.1.2 answers 0.0.0.0 for malware/phishing domains."""
     domain = registrable_domain(domain)
     answers, state = await _dns_answers(domain, CLOUDFLARE_FAMILIES)
-    if state == "unavailable":
+    if state != "answers" or not answers:
         return ReputationResult(False, "Cloudflare blocklist unavailable", f"Resolver {CLOUDFLARE_FAMILIES} did not answer for {domain}")
     null_routed = any(ip in {"0.0.0.0", "::"} for ip in answers)
     if null_routed:
@@ -172,9 +195,9 @@ async def spamhaus_dbl(domain: str) -> ReputationResult:
     answers, state = await _dns_answers(f"{domain}.dbl.spamhaus.org", PUBLIC_RESOLVER)
     if state == "unavailable":
         return ReputationResult(False, "Spamhaus DBL unavailable", f"DNS query for {domain}.dbl.spamhaus.org timed out")
-    verdict = _listing_from(answers, unavailable_prefixes=("127.255.255.",))
+    verdict = _listing_from(answers, state, SPAMHAUS_CODES)
     if verdict == "unavailable":
-        return ReputationResult(False, "Spamhaus DBL unavailable", "Spamhaus refused the query from this resolver (public resolver block)")
+        return ReputationResult(False, "Spamhaus DBL unavailable", "Spamhaus returned no interpretable listing result")
     if verdict == "listed":
         return ReputationResult(
             True,
@@ -195,7 +218,9 @@ async def surbl(domain: str) -> ReputationResult:
     answers, state = await _dns_answers(f"{domain}.multi.surbl.org", PUBLIC_RESOLVER)
     if state == "unavailable":
         return ReputationResult(False, "SURBL unavailable", f"DNS query for {domain}.multi.surbl.org timed out")
-    verdict = _listing_from(answers)
+    verdict = _listing_from(answers, state, SURBL_CODES)
+    if verdict == "unavailable":
+        return ReputationResult(False, "SURBL unavailable", "SURBL returned no interpretable listing result")
     if verdict == "listed":
         return ReputationResult(
             True,
@@ -224,18 +249,17 @@ async def quad9(domain: str) -> ReputationResult:
             f"{QUAD9} resolves {domain} to {answers[0]} (not blocked)",
             {"listed": False, "answers": answers, "source": f"DNS {QUAD9}"},
         )
-    control, control_state = await _dns_answers(domain, PUBLIC_RESOLVER)
-    if control_state == "unavailable" or not control:
+    if state != "quad9-blocked":
         return ReputationResult(
             False,
             "Quad9 check inconclusive",
-            f"{QUAD9} returned no address for {domain}, but the domain does not resolve through {PUBLIC_RESOLVER} either, so blocking cannot be proven",
+            f"{QUAD9} returned no A record or documented block response for {domain}",
             {"source": f"DNS {QUAD9}"},
         )
     return ReputationResult(
         True,
         "Blocked by Quad9",
-        f"{QUAD9} returns NXDOMAIN for {domain} while {PUBLIC_RESOLVER} resolves it to {control[0]} — Quad9's malware/phishing feed lists it",
+        f"{QUAD9} returned NXDOMAIN without an authority record for {domain}, Quad9's documented block response",
         {"listed": True, "answers": [], "source": f"DNS {QUAD9}"},
     )
 
@@ -243,6 +267,9 @@ async def quad9(domain: str) -> ReputationResult:
 async def gather_reputation(domain: str) -> dict[str, ReputationResult]:
     """Run every source concurrently; a failing source never blocks the others."""
     names = ("age", "cloudflare", "quad9", "spamhaus", "surbl")
+    if is_ip_literal(domain):
+        return {name: ReputationResult(False, f"{name} unavailable", "This source checks domain names")
+                for name in names}
     results = await asyncio.gather(
         domain_age(domain),
         cloudflare_blocklist(domain),
