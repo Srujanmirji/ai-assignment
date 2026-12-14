@@ -12,3 +12,5 @@ node_modules/
 .playwright-mcp/
 .superbrain/
 static/redesign-check/
+.vercel
+.env*
