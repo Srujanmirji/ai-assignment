@@ -1,0 +1,6 @@
+frontend/node_modules
+tests
+docs
+.venv
+__pycache__
+.env
