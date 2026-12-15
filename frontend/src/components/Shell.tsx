@@ -56,6 +56,11 @@ export function Shell({ page, children, openAssistant }: { page: Page; children:
       <div className="drawer-head"><h2 id="navigation-title">Trust Analyzer</h2><button className="icon-button" aria-label="Close navigation" onClick={() => menu.current?.close()}><X size={21}/></button></div>
       <NavLinks page={page} close={() => menu.current?.close()}/>
     </dialog>
-    <main className="main" id="main-content" tabIndex={-1}>{children}</main>
+    <main className="main" id="main-content" tabIndex={-1}>
+      {children}
+      <footer className="site-footer"><nav aria-label="About this site">
+        <a href="/about">About</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/contact">Contact</a>
+      </nav></footer>
+    </main>
   </div>;
 }

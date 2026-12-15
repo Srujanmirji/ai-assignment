@@ -415,6 +415,10 @@ html:has(dialog[open]) { overflow-y: clip; }
 .chat-intro p { color: var(--secondary); margin-top: var(--space-2); }
 .msg { max-width: 100%; background: var(--raised); border: 1px solid var(--line); padding: var(--space-3) var(--space-3); border-radius: 12px 12px 12px 4px; font-size: var(--text-interface); overflow-wrap: anywhere; }
 .msg-user { align-self: flex-end; max-width: 92%; background: var(--orange-wash); border-radius: 12px 12px 4px 12px; }
+.site-footer { margin-top: var(--space-8); padding-top: var(--space-4); border-top: 1px solid var(--line); }
+.site-footer nav { display: flex; flex-wrap: wrap; gap: 0 var(--space-4); }
+.site-footer a { display: inline-flex; align-items: center; min-height: 44px; color: var(--secondary); font-size: var(--text-interface); text-underline-offset: 3px; }
+.site-footer a:hover { color: var(--ink); }
 .msg-followups { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-1); }
 .msg-notice { margin-top: var(--space-2); color: var(--secondary); }
 .msg-intent { display: block; margin-bottom: var(--space-1); color: var(--secondary); font-size: var(--text-label); }

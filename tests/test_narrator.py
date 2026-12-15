@@ -329,14 +329,24 @@ def test_free_form_questions_about_the_scan_go_to_the_analyst(report: Report, qu
     assert "I can explain the scan" in reply.text  # the fallback when the analyst is unavailable
 
 
-def test_greetings_and_unreachable_or_listed_sites_keep_the_built_in_reply(report: Report) -> None:
+def test_greetings_and_small_talk_reach_the_analyst_with_or_without_a_scan(report: Report) -> None:
+    session = ChatSession()
+    reply = session.handle("hi there")
+    assert reply is not None and reply.allow_analysis  # no scan yet: still a conversation
+
+    session.set_report(report)
+    assert session.handle("hi there").allow_analysis
+    assert session.handle("thanks, that helps").allow_analysis
+
+
+def test_listed_or_unreachable_sites_still_chat_but_keep_verdict_topics_deterministic(report: Report) -> None:
     session = ChatSession()
     session.set_report(report)
-    assert not session.handle("hi there").allow_analysis
-
     report.reachable = False
-    assert not session.handle("Would you let my kids use this site?").allow_analysis
+    assert session.handle("Would you let my kids use this site?").allow_analysis
+    assert not session.handle("What does the reputation show?").allow_analysis
 
     report.reachable = True
     report.findings += [Finding("blocklist-cf", "One reputation provider", "reputation", 0, 4, "fail", "Listed")]
-    assert not session.handle("Would you let my kids use this site?").allow_analysis
+    assert session.handle("Would you let my kids use this site?").allow_analysis
+    assert not session.handle("Is it safe?").allow_analysis

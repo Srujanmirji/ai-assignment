@@ -169,3 +169,20 @@ def test_markdown_the_chat_cannot_render_is_stripped(report) -> None:
     raw = "## Verdict\nThe site scored **70/100** (__grade C__).\n- **HTTPS** passes for `example.com` (*pass*, `header_csp`)"
     answer = ask(Analyst(fake_client(FakeCompletions(reply_with(raw)))), report, "is it safe?")
     assert answer == "Verdict\nThe site scored 70/100 (grade C).\n- HTTPS passes for `example.com` (pass, `header_csp`)"
+
+
+def test_chat_without_a_scan_sends_no_report_and_says_so():
+    from analyst import NO_SCAN_NOTE, build_messages
+
+    messages = build_messages(None, "hi", [])
+
+    assert messages[0]["content"].endswith(NO_SCAN_NOTE)
+    assert messages[1] == {"role": "user", "content": "hi"}
+    assert len(messages) == 2
+
+
+def test_chat_without_a_scan_still_rejects_safety_guarantees():
+    from analyst import _contradicts_report
+
+    assert _contradicts_report("Any site I scan is completely safe.", None)
+    assert not _contradicts_report("Send me a domain and I will scan it.", None)

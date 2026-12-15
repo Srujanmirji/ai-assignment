@@ -127,7 +127,7 @@ class StubAnalyst:
         self.calls: list[tuple] = []
 
     async def answer(self, report, question, history):
-        self.calls.append((report.domain, question, list(history)))
+        self.calls.append((report.domain if report else None, question, list(history)))
         return self.text
 
 
@@ -250,3 +250,14 @@ def test_favicon_is_session_bound_and_only_serves_images(client, patched_scan, m
     assert calls[0][1]["binary"]
     data = b"<html>not an image</html>"
     assert client.get(f"/api/favicon/{session}").status_code == 404
+
+
+def test_greeting_without_any_scan_is_answered_by_the_analyst(client: TestClient, monkeypatch) -> None:
+    stub = StubAnalyst("Hi! Send me a domain and I will scan it.")
+    monkeypatch.setattr(app_module, "analyst", stub)
+
+    body = client.post("/api/chat", json={"session_id": "t-hello", "message": "hi"}).json()
+
+    assert body["reply"] == "Hi! Send me a domain and I will scan it."
+    assert body["source"] == "ai"
+    assert stub.calls == [(None, "hi", [])]
