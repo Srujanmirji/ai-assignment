@@ -120,6 +120,8 @@ def test_full_session_table_evicts_only_the_oldest(client: TestClient, patched_s
 class StubAnalyst:
     """Records what the chat asked and answers with a fixed text (or None to fall back)."""
 
+    enabled = True
+
     def __init__(self, text: str | None) -> None:
         self.text = text
         self.calls: list[tuple] = []
@@ -154,6 +156,8 @@ def test_chat_falls_back_to_rules_when_the_analyst_cannot_answer(client: TestCli
 
 def test_chat_falls_back_when_the_analyst_raises(client: TestClient, patched_scan, monkeypatch, caplog) -> None:
     class Broken:
+        enabled = True
+
         async def answer(self, *args):
             raise RuntimeError("boom")
 

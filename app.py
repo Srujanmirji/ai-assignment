@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from time import monotonic
@@ -23,6 +25,7 @@ from pydantic import BaseModel, Field
 
 from analyst import Analyst
 from narrator import ChatSession, extract_url
+from persistence import AiBudget, redis_from_env
 from runtime import Admission, ApiBoundary, Busy
 from safety import UnsafeUrl, safe_fetch, validate_url
 from scanner import Report, scan
@@ -60,6 +63,9 @@ SESSION_TTL = 60 * 60
 sessions: dict[str, ChatSession] = {}
 analyst = Analyst()
 _session_expiry: dict[str, float] = {}
+# Shared store for hosts whose requests can land on different instances (see persistence.py).
+redis = redis_from_env()
+ai_budget = AiBudget(redis)
 
 
 def _stored_session(session_id: str) -> ChatSession | None:
@@ -80,20 +86,49 @@ async def _purge_sessions() -> None:
                 _stored_session(session_id)
 
 
-async def _session(session_id: str | None) -> ChatSession:
-    if not session_id or session_id == "default":
-        return ChatSession()
-    session = _stored_session(session_id)
-    if session is not None:
-        return session
-    while len(sessions) >= MAX_SESSIONS:
+def _adopt(session_id: str, session: ChatSession) -> ChatSession:
+    while len(sessions) >= MAX_SESSIONS and session_id not in sessions:
         oldest = next(iter(sessions))
         del sessions[oldest]
         _session_expiry.pop(oldest, None)
-    session = ChatSession()
     sessions[session_id] = session
     _session_expiry[session_id] = monotonic() + SESSION_TTL
     return session
+
+
+def _is_stored_id(session_id: str | None) -> bool:
+    return bool(session_id) and session_id != "default"
+
+
+async def _load(session_id: str) -> ChatSession | None:
+    """The stored session. With a shared store it is read fresh, so every instance agrees."""
+    if redis is not None:
+        raw = await redis.get(f"chat:{session_id}")
+        if raw is not None:
+            try:
+                return _adopt(session_id, ChatSession.from_dict(json.loads(raw)))
+            except (ValueError, KeyError, TypeError):
+                logger.warning("stored_session_unreadable")
+    return _stored_session(session_id)
+
+
+async def _persist(session_id: str | None, session: ChatSession) -> None:
+    if redis is not None and _is_stored_id(session_id):
+        await redis.set(f"chat:{session_id}", json.dumps(session.to_dict()), SESSION_TTL)
+
+
+async def _session(session_id: str | None) -> ChatSession:
+    if not _is_stored_id(session_id):
+        return ChatSession()
+    return await _load(session_id) or _adopt(session_id, ChatSession())
+
+
+def _visitor(request: Request) -> str:
+    # Vercel's edge sets this header itself; elsewhere it could be spoofed, so only trust it there.
+    forwarded = request.headers.get("x-vercel-forwarded-for") if os.environ.get("VERCEL") else None
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
 
 
 async def _scan(raw_url: str) -> Report:
@@ -130,6 +165,7 @@ class ChatOut(BaseModel):
     intent: str = "chat"
     report: dict | None = None
     source: str = "rules"  # "ai" when the Groq analyst wrote the reply
+    notice: str | None = None  # why an answer is built-in when the AI was expected
 
 
 class ChatResetIn(BaseModel):
@@ -209,13 +245,15 @@ async def scan_endpoint(body: ScanIn) -> JSONResponse:
         return JSONResponse({"error": "The scan failed unexpectedly. Try again.", "kind": "internal"}, status_code=500)
     # A dashboard scan becomes the chat session's context, so follow-up questions
     # answer from the report the user is looking at instead of asking for a URL.
-    (await _session(body.session_id)).set_report(report)
+    session = await _session(body.session_id)
+    session.set_report(report)
+    await _persist(body.session_id, session)
     return JSONResponse(report.as_dict())
 
 
 @app.get("/api/favicon/{session_id}")
 async def favicon(session_id: str) -> Response:
-    session = _stored_session(session_id)
+    session = await _load(session_id)
     if session is None or session.report is None or not session.report.reachable:
         raise HTTPException(status_code=404)
     try:
@@ -250,9 +288,10 @@ async def favicon(session_id: str) -> Response:
 
 @app.post("/api/chat/reset", status_code=204)
 async def reset_chat(body: ChatResetIn) -> Response:
-    session = _stored_session(body.session_id)
+    session = await _load(body.session_id)
     if session is not None:
         session.clear_history()
+        await _persist(body.session_id, session)
     return Response(status_code=204)
 
 
@@ -267,27 +306,36 @@ async def _ask_analyst(report: Report, question: str, history: list[tuple[str, s
 
 
 @app.post("/api/chat", response_model=ChatOut)
-async def chat(body: ChatIn) -> ChatOut:
+async def chat(body: ChatIn, request: Request) -> ChatOut:
     if body.scanned_at:
-        session = _stored_session(body.session_id) if body.session_id else None
+        session = await _load(body.session_id) if body.session_id else None
         if session is None or session.report is None or body.scanned_at != session.report.scanned_at:
             raise HTTPException(status_code=409, detail="This scan’s assistant session has expired. Rescan to ask questions about it.")
     else:
         session = await _session(body.session_id)
 
     reply = session.handle(body.message)
+    await _persist(body.session_id, session)
     if reply is not None:
         if session.report is None or reply.intent == "help" or not reply.allow_analysis:
             return ChatOut(reply=reply.text, intent=reply.intent)
         question = body.message.strip()
         report_context = session.report
         history = list(session.history)
-        text, source = await _ask_analyst(report_context, question, history), "ai"
+        text, notice = None, None
+        if not analyst.enabled:
+            pass
+        elif await ai_budget.allow(_visitor(request)):
+            text = await _ask_analyst(report_context, question, history)
+        else:
+            notice = f"AI answers are limited to {ai_budget.per_visitor_text}. This is a built-in answer."
+        source = "ai"
         if text is None:
             text, source = reply.text, "rules"
         if session.report is report_context and session.history == history:
             session.remember(question, text)
-        return ChatOut(reply=text, intent=reply.intent, source=source)
+            await _persist(body.session_id, session)
+        return ChatOut(reply=text, intent=reply.intent, source=source, notice=notice)
 
     try:
         report = await _scan(extract_url(body.message) or body.message)
@@ -303,5 +351,8 @@ async def chat(body: ChatIn) -> ChatOut:
         logger.error("chat_scan_failed error_type=%s", type(exc).__name__)
         raise HTTPException(status_code=500, detail="The scan failed unexpectedly. Try again.") from exc
 
+    destination_id = body.next_scan_session_id or body.session_id
     destination = await _session(body.next_scan_session_id) if body.next_scan_session_id else session
-    return ChatOut(reply=destination.format_scan(report), report=report.as_dict())
+    text = destination.format_scan(report)
+    await _persist(destination_id, destination)
+    return ChatOut(reply=text, report=report.as_dict())
