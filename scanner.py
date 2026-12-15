@@ -23,7 +23,7 @@ import json
 import re
 import ssl
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime
 from urllib.parse import urljoin, urlparse
 
@@ -244,6 +244,13 @@ class Report:
         payload["evidence_count"] = len(self.findings)
         payload["verified_count"] = sum(1 for f in self.findings if f.status != "unavailable")
         return payload
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Report":
+        """Rebuild a report from as_dict() output, ignoring the derived keys it adds."""
+        known = {f.name for f in fields(cls)} - {"findings"}
+        return cls(**{k: v for k, v in data.items() if k in known},
+                   findings=[Finding(**f) for f in data.get("findings", [])])
 
 
 def _severity(finding: Finding) -> str:

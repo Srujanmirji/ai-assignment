@@ -101,6 +101,18 @@ class ChatSession:
         self.history: list[tuple[str, str]] = []
         self._last_topic: str | None = None
 
+    def to_dict(self) -> dict:
+        return {"report": self.report.as_dict() if self.report else None,
+                "history": [list(turn) for turn in self.history], "topic": self._last_topic}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ChatSession":
+        session = cls()
+        session.report = Report.from_dict(data["report"]) if data.get("report") else None
+        session.history = [(question, answer) for question, answer in data.get("history", [])]
+        session._last_topic = data.get("topic")
+        return session
+
     def set_report(self, report: Report) -> None:
         """A new scan starts a new conversation about it."""
         self.report = report

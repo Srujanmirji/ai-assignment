@@ -9,6 +9,7 @@ export interface Message {
   text: string;
   intent?: string;
   source?: "ai" | "rules";
+  notice?: string | null;
 }
 
 const prompts = [
@@ -92,6 +93,7 @@ export function ChatRail({ dialogRef, messages, busy, report, onSend, onClear, o
         return <article key={message.id} className={`msg msg-${message.role}`} aria-label={message.role === "user" ? "You" : "Assistant"}>
           <span className="msg-intent">{message.role === "user" ? "You" : message.source === "ai" ? "AI analyst" : message.intent === "error" ? "Assistant" : "Built-in answer"}</span>
           <MessageBody text={message.text}/>
+          {message.notice && <p className="msg-notice small">{message.notice}</p>}
           {message.role === "bot" && <div className="msg-actions">
             {reference && <button type="button" className="text-link" onClick={() => onEvidence(reference.tab, reference.category)}>View supporting evidence <ArrowRight size={14}/></button>}
             <button type="button" className="icon-button" aria-label={copied === message.id ? "Response copied" : "Copy response"} onClick={() => void copy(message)}>{copied === message.id ? <Check size={17}/> : <Copy size={17}/>}</button>

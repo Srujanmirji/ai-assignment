@@ -107,4 +107,6 @@ export interface ChatReply {
   report?: Report | null;
   /** "ai" when the Groq analyst wrote the reply, "rules" for the built-in narrator. */
   source?: "ai" | "rules";
+  /** Why a built-in answer was used when an AI answer was expected (usage limit). */
+  notice?: string | null;
 }

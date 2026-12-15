@@ -61,6 +61,8 @@ def no_real_analyst(monkeypatch):
     import app
 
     class Off:
+        enabled = False
+
         async def answer(self, report, question, history):
             return None
 

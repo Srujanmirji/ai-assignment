@@ -144,7 +144,7 @@ export default function App() {
     setMessages((previous) => [...previous, question]);
     try {
       const answer = await sendChat(active?.session ?? ambientSession, text, next, report?.scanned_at);
-      const message: Message = { id: newSession(), role: "bot", text: answer.reply, intent: answer.intent, source: answer.source };
+      const message: Message = { id: newSession(), role: "bot", text: answer.reply, intent: answer.intent, source: answer.source, notice: answer.notice };
       if (answer.report) {
         remember({ session: next, report: answer.report });
         setMessages([question, message]);
