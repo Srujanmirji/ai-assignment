@@ -312,3 +312,31 @@ def test_unavailable_evidence_does_not_become_a_pass_or_failure(report: Report) 
     assert "No sub-pages were crawled" in session.handle("which pages?").text
     assert "(N/A)" in session.handle("show the evidence").text
     assert "0/8" not in session.handle("show the evidence").text
+
+
+@pytest.mark.parametrize("question", [
+    "Is this company based in Europe?",
+    "Would you let my kids use this site?",
+    "which finding would worry you most",
+])
+def test_free_form_questions_about_the_scan_go_to_the_analyst(report: Report, question: str) -> None:
+    session = ChatSession()
+    session.set_report(report)
+
+    reply = session.handle(question)
+
+    assert reply is not None and reply.allow_analysis
+    assert "I can explain the scan" in reply.text  # the fallback when the analyst is unavailable
+
+
+def test_greetings_and_unreachable_or_listed_sites_keep_the_built_in_reply(report: Report) -> None:
+    session = ChatSession()
+    session.set_report(report)
+    assert not session.handle("hi there").allow_analysis
+
+    report.reachable = False
+    assert not session.handle("Would you let my kids use this site?").allow_analysis
+
+    report.reachable = True
+    report.findings += [Finding("blocklist-cf", "One reputation provider", "reputation", 0, 4, "fail", "Listed")]
+    assert not session.handle("Would you let my kids use this site?").allow_analysis

@@ -9,6 +9,12 @@ const categoryIcons = {
 };
 
 const labels: Record<string, string> = { headers: "Security Headers", content: "Policies & Contact" };
+/** Let a long domain wrap at its dots only, never inside a label such as "trust-analyzer". */
+function domainParts(domain: string) {
+  return domain.split(".").map((part, index, all) =>
+    <span key={index} className="domain-part">{part}{index < all.length - 1 && <>.<wbr/></>}</span>);
+}
+
 const scorePath = "M 38 111 A 51 51 0 1 1 112 111";
 
 export function SiteIcon({ report, session }: { report: Report; session: string }) {
@@ -62,7 +68,7 @@ export function ScoreCard({ report, session, animated }: { report: Report; sessi
     <div className="score-main">
       <ScoreDial report={report} animated={animated}/>
       <div className="score-identity">
-        <div className="site-title"><SiteIcon report={report} session={session}/><div><p className="small">Trust score</p><h2 id="score-title">{report.domain}</h2></div></div>
+        <div className="site-title"><SiteIcon report={report} session={session}/><div><p className="small">Trust score</p><h2 id="score-title">{domainParts(report.domain)}</h2></div></div>
         <div className="score-verdict"><span className={`tag tag-${assessment.tone}`}>Grade {report.grade}</span><strong>{assessment.label}</strong></div>
       </div>
     </div>

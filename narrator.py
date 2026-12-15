@@ -178,9 +178,12 @@ class ChatSession:
                     f"Ready. Current report: {self.report.domain} scored {self.report.score}/100. "
                     "Ask about the evidence or what affected its score."
                 )
+            # No keyword topic: still a question about this scan, so the analyst may answer from the report.
+            # The text below is what the user sees when the analyst is unavailable.
             return Reply(
                 f"I can explain the scan of {self.report.domain}. Try `why the score`, `issues`, "
-                "`redirects`, `reputation`, or `is it safe?`"
+                "`redirects`, `reputation`, or `is it safe?`",
+                allow_analysis=self.report.reachable and not any(_confirmed_risks(self.report)),
             )
         self._last_topic = intent
         return Reply(
