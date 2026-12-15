@@ -173,3 +173,16 @@ export function exportReport(report: Report) {
   link.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+/** Up to three next questions that fit this result, skipping any the user has already asked. */
+export function followUps(report: Pick<Report, "findings">, asked: string[]): string[] {
+  const hasIssues = report.findings.some(({ status }) => status === "fail" || status === "partial");
+  const hasGaps = report.findings.some(({ status }) => status === "unavailable");
+  const candidates = [
+    ...(hasIssues ? ["Which problem matters most?", "How would the site owner fix it?"] : ["What can this scan not check?"]),
+    ...(hasGaps ? ["Why couldn't some checks run?"] : []),
+    "Is it safe to sign in or pay here?",
+  ];
+  const done = new Set(asked.map((question) => question.trim().toLowerCase()));
+  return candidates.filter((question) => !done.has(question.toLowerCase())).slice(0, 3);
+}

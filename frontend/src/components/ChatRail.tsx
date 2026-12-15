@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, Check, Copy, Shield, Trash2, X } from "lucide-react";
+import { followUps } from "../reports";
 import type { Report } from "../types";
 import type { EvidenceTab } from "./FindingsPanel";
 
@@ -32,6 +33,19 @@ function MessageBody({ text }: { text: string }) {
       {(line.startsWith("- ") ? line.slice(2) : line).split(/(`[^`]+`)/g).map((part, partIndex) =>
         part.startsWith("`") && part.endsWith("`") ? <code key={partIndex}>{part.slice(1, -1)}</code> : part)}
     </p>)}</div>;
+}
+
+function FollowUps({ report, messages, busy, submit }: {
+  report: Report | null; messages: Message[]; busy: boolean; submit: (text: string) => void;
+}) {
+  const last = messages.at(-1);
+  if (!report || busy || !last || last.role !== "bot" || last.intent === "error") return null;
+  const asked = messages.filter(({ role }) => role === "user").map(({ text }) => text);
+  const questions = followUps(report, asked);
+  if (!questions.length) return null;
+  return <div className="msg-followups" role="group" aria-label="Follow-up questions">
+    {questions.map((question) => <button type="button" className="chip" key={question} onClick={() => submit(question)}>{question}</button>)}
+  </div>;
 }
 
 function Prompts({ report, busy, submit }: { report: Report | null; busy: boolean; submit: (text: string) => void }) {
@@ -100,7 +114,8 @@ export function ChatRail({ dialogRef, messages, busy, report, onSend, onClear, o
           </div>}
         </article>;
       })}
-      {busy && <p className="chat-pending">Reviewing the evidence…</p>}
+      <FollowUps report={report} messages={messages} busy={busy} submit={submit}/>
+      {busy && <p className="chat-pending" role="status">Reviewing the evidence…</p>}
     </div>
     <div className="chat-bottom">
       <span className="sr-only" role="status">{copyStatus}</span>

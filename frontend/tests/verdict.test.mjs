@@ -1,6 +1,6 @@
-import { deepEqual, equal, match } from "node:assert/strict";
+import { deepEqual, equal, match, ok } from "node:assert/strict";
 import test from "node:test";
-import { byUrgency, categoryTone, findingTone, friendlyError, groupByDomain, verdict } from "../src/reports.ts";
+import { byUrgency, categoryTone, findingTone, friendlyError, followUps, groupByDomain, verdict } from "../src/reports.ts";
 
 const finding = (id, status, category = "transport") => ({ id, status, category, label: id, points: 0, max_points: 3, evidence: "", recommendation: "" });
 const report = (findings, issues = [], extra = {}) => ({ reachable: true, findings, issues, ...extra });
@@ -31,4 +31,17 @@ test("history keeps the newest scan per domain and the one before it", () => {
   const scan = (session, domain) => ({ session, report: { domain } });
   const groups = groupByDomain([scan("3", "a.com"), scan("2", "b.com"), scan("1", "a.com")]);
   deepEqual(groups.map(({ latest, previous, count }) => [latest.session, previous?.session, count]), [["3", "1", 2], ["2", undefined, 1]]);
+});
+
+test("followUps suggest next questions that fit the result and skip ones already asked", () => {
+  const withIssues = { findings: [{ status: "fail" }, { status: "pass" }] };
+  const clean = { findings: [{ status: "pass" }] };
+  const withGaps = { findings: [{ status: "pass" }, { status: "unavailable" }] };
+
+  deepEqual(followUps(withIssues, []).slice(0, 2), ["Which problem matters most?", "How would the site owner fix it?"]);
+  ok(followUps(clean, []).includes("What can this scan not check?"));
+  ok(!followUps(clean, []).includes("Which problem matters most?"));
+  ok(followUps(withGaps, []).includes("Why couldn't some checks run?"));
+  ok(!followUps(withIssues, ["which problem matters most?"]).includes("Which problem matters most?"));
+  ok(followUps(withIssues, []).length <= 3);
 });
