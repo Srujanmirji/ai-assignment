@@ -1,0 +1,23 @@
+import pytest
+
+from links import MAX_LINKS, extract_links
+
+
+def test_pulls_distinct_sites_from_a_message_in_order():
+    text = "Your parcel is held. Pay at https://post-fee.example.com/pay?id=7 or visit royalmail-track.co.uk today. " \
+           "Details: https://post-fee.example.com/other"
+    assert extract_links(text) == ["https://post-fee.example.com/pay?id=7", "royalmail-track.co.uk"]
+
+
+def test_ignores_email_addresses_and_trailing_punctuation():
+    assert extract_links("Mail help@example.com or see example.org/faq.") == ["example.org/faq"]
+
+
+def test_caps_how_many_sites_are_scanned():
+    text = " ".join(f"https://site{i}.example.net/" for i in range(MAX_LINKS + 4))
+    assert len(extract_links(text)) == MAX_LINKS
+
+
+@pytest.mark.parametrize("text", ["", "no links here at all", "version 3.2 released"])
+def test_text_without_links_gives_nothing(text):
+    assert extract_links(text) == []

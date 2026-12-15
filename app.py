@@ -6,6 +6,8 @@ import asyncio
 import json
 import logging
 import os
+import re
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 from time import monotonic
@@ -26,7 +28,11 @@ from pydantic import BaseModel, Field
 from analyst import Analyst
 from narrator import ChatSession, extract_url
 import pages
+from actions import Action, detect_action
+from compare import compare_reply, compare_reports
+from links import MAX_LINKS, extract_links, links_reply
 from persistence import AiBudget, redis_from_env
+from share import ShareStore
 from runtime import Admission, ApiBoundary, Busy
 from safety import UnsafeUrl, safe_fetch, validate_url
 from scanner import Report, scan
@@ -67,6 +73,10 @@ _session_expiry: dict[str, float] = {}
 # Shared store for hosts whose requests can land on different instances (see persistence.py).
 redis = redis_from_env()
 ai_budget = AiBudget(redis)
+share_budget = AiBudget(redis, scope="share", per_visitor=20, visitor_window=3600, overall=1000, overall_window=86400)
+shares = ShareStore(redis)
+SHARE_ID = re.compile(r"[A-Za-z0-9_-]{8,32}")
+SCAN_CONCURRENCY = 3
 
 
 def _stored_session(session_id: str) -> ChatSession | None:
@@ -132,6 +142,44 @@ def _visitor(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+async def _try_scan(raw_url: str, *, soft_busy: bool = False) -> tuple[Report | None, dict | None]:
+    """The report, or {"error", "kind", "status"} saying why there is none. Busy propagates unless ``soft_busy``."""
+    try:
+        return await _scan(raw_url), None
+    except UnsafeUrl as exc:
+        return None, {"error": _error_text(exc), "kind": "blocked", "status": 400}
+    except Busy as exc:
+        if not soft_busy:
+            raise
+        return None, {"error": exc.message, "kind": "capacity", "status": exc.status}
+    except TimeoutError:
+        return None, {"error": "The scan reached its time limit. Try again.", "kind": "timeout", "status": 504}
+    except (httpx.HTTPError, OSError) as exc:
+        return None, {"error": f"Network failure: {_error_text(exc)}", "kind": "network", "status": 502}
+    except Exception as exc:  # noqa: BLE001 - API boundary redacts unexpected errors
+        logger.error("scan_failed error_type=%s", type(exc).__name__)
+        return None, {"error": "The scan failed unexpectedly. Try again.", "kind": "internal", "status": 500}
+
+
+async def _seed(report: Report) -> str:
+    """A new chat session already holding ``report``, so its follow-up questions work."""
+    session_id = secrets.token_urlsafe(12)
+    session = _adopt(session_id, ChatSession())
+    session.set_report(report)
+    await _persist(session_id, session)
+    return session_id
+
+
+async def _scan_many(urls: list[str]) -> list[tuple[Report | None, dict | None]]:
+    gate = asyncio.Semaphore(SCAN_CONCURRENCY)
+
+    async def one(url: str) -> tuple[Report | None, dict | None]:
+        async with gate:
+            return await _try_scan(url, soft_busy=True)
+
+    return list(await asyncio.gather(*(one(url) for url in urls)))
+
+
 async def _scan(raw_url: str) -> Report:
     url = validate_url(raw_url)
     wire = httpx.URL(url).copy_with(fragment=None)
@@ -167,6 +215,9 @@ class ChatOut(BaseModel):
     report: dict | None = None
     source: str = "rules"  # "ai" when the Groq analyst wrote the reply
     notice: str | None = None  # why an answer is built-in when the AI was expected
+    links: list[dict] | None = None  # results of checking every link in a pasted message
+    compare: dict | None = None  # two scanned sites and how they differ
+    share_path: str | None = None  # path of a freshly made shareable report
 
 
 class ChatResetIn(BaseModel):
@@ -241,25 +292,103 @@ async def readiness() -> JSONResponse:
 
 @app.post("/api/scan")
 async def scan_endpoint(body: ScanIn) -> JSONResponse:
-    try:
-        report = await _scan(body.url)
-    except UnsafeUrl as exc:
-        return JSONResponse({"error": _error_text(exc), "kind": "blocked"}, status_code=400)
-    except Busy:
-        raise
-    except TimeoutError:
-        return JSONResponse({"error": "The scan reached its time limit. Try again.", "kind": "timeout"}, 504)
-    except (httpx.HTTPError, OSError) as exc:
-        return JSONResponse({"error": f"Network failure: {_error_text(exc)}", "kind": "network"}, status_code=502)
-    except Exception as exc:  # noqa: BLE001 - API boundary redacts unexpected errors
-        logger.error("scan_failed error_type=%s", type(exc).__name__)
-        return JSONResponse({"error": "The scan failed unexpectedly. Try again.", "kind": "internal"}, status_code=500)
+    report, failure = await _try_scan(body.url)
+    if failure is not None:
+        return JSONResponse({"error": failure["error"], "kind": failure["kind"]}, status_code=failure["status"])
     # A dashboard scan becomes the chat session's context, so follow-up questions
     # answer from the report the user is looking at instead of asking for a URL.
     session = await _session(body.session_id)
     session.set_report(report)
     await _persist(body.session_id, session)
     return JSONResponse(report.as_dict())
+
+
+async def _check_links(urls: list[str]) -> list[dict]:
+    """Scan each site; every result carries its own chat session so it can be opened and questioned."""
+    results = []
+    for url, (report, failure) in zip(urls, await _scan_many(urls), strict=True):
+        if report is None:
+            results.append({"url": url, "ok": False, "error": failure["error"], "kind": failure["kind"]})
+        else:
+            results.append({"url": url, "ok": True, "report": report.as_dict(), "session": await _seed(report)})
+    return results
+
+
+async def _compare(first: str, second: str) -> tuple[dict | None, dict | None]:
+    """Both sites and their comparison, or the failure naming which side could not be scanned."""
+    outcomes = await _scan_many([first, second])
+    for label, (report, failure) in zip(("first", "second"), outcomes, strict=True):
+        if report is None:
+            return None, {**failure, "error": f"The {label} site could not be scanned: {failure['error']}"}
+    (a, _), (b, _) = outcomes
+    return {
+        "a": {"report": a.as_dict(), "session": await _seed(a)},
+        "b": {"report": b.as_dict(), "session": await _seed(b)},
+        "comparison": compare_reports(a, b),
+        "text": compare_reply(compare_reports(a, b), a, b),
+    }, None
+
+
+class LinksIn(BaseModel):
+    text: str = Field(max_length=4000)
+
+
+@app.post("/api/links")
+async def links_endpoint(body: LinksIn) -> JSONResponse:
+    found = extract_links(body.text, limit=50)
+    if not found:
+        return JSONResponse({"error": "No links found in that text. Paste the message with its links.", "kind": "input"}, 400)
+    urls = found[:MAX_LINKS]
+    return JSONResponse({"results": await _check_links(urls), "skipped": len(found) - len(urls)})
+
+
+class CompareIn(BaseModel):
+    a: str = Field(max_length=2048)
+    b: str = Field(max_length=2048)
+
+
+@app.post("/api/compare")
+async def compare_endpoint(body: CompareIn) -> JSONResponse:
+    payload, failure = await _compare(body.a, body.b)
+    if failure is not None:
+        return JSONResponse({"error": failure["error"], "kind": failure["kind"]}, status_code=failure["status"])
+    return JSONResponse({key: payload[key] for key in ("a", "b", "comparison")})
+
+
+class ShareIn(BaseModel):
+    session_id: str = Field(max_length=64)
+    scanned_at: str = Field(max_length=64)
+
+
+async def _share_path(report: Report, request: Request) -> str | None:
+    """Store ``report`` and return its path, or None when this visitor has made too many links."""
+    if not await share_budget.allow(_visitor(request)):
+        return None
+    return f"/r/{await shares.put(report.as_dict())}"
+
+
+@app.post("/api/share")
+async def share_endpoint(body: ShareIn, request: Request) -> JSONResponse:
+    session = await _load(body.session_id)
+    if session is None or session.report is None or session.report.scanned_at != body.scanned_at:
+        raise HTTPException(status_code=409, detail="This scan is no longer available to share. Rescan and try again.")
+    path = await _share_path(session.report, request)
+    if path is None:
+        return JSONResponse({"error": "You have made a lot of links. Try again later.", "kind": "rate_limit"}, 429)
+    return JSONResponse({"id": path.removeprefix("/r/"), "path": path})
+
+
+@app.get("/api/share/{share_id}")
+async def open_share(share_id: str) -> JSONResponse:
+    data = await shares.get(share_id) if SHARE_ID.fullmatch(share_id) else None
+    if data is None:
+        raise HTTPException(status_code=404, detail="This shared report has expired or does not exist.")
+    return JSONResponse({"report": data, "session": await _seed(Report.from_dict(data))})
+
+
+@app.get("/r/{share_id}", include_in_schema=False)
+async def shared_page(share_id: str) -> FileResponse:
+    return await index()
 
 
 @app.get("/api/favicon/{session_id}")
@@ -316,6 +445,23 @@ async def _ask_analyst(report: Report | None, question: str, history: list[tuple
         return None
 
 
+async def _run_action(action: Action, session: ChatSession, request: Request) -> ChatOut:
+    if action.kind == "share":
+        path = await _share_path(session.report, request)
+        if path is None:
+            return ChatOut(reply="You have made a lot of share links. Try again later.", intent="action")
+        return ChatOut(reply="I made a link to this report. Anyone with it can read the report for 30 days.",
+                       intent="action", share_path=path)
+    if action.kind == "compare":
+        payload, failure = await _compare(*action.urls)
+        if failure is not None:
+            return ChatOut(reply=failure["error"], intent="action")
+        return ChatOut(reply=payload["text"], intent="action",
+                       compare={key: payload[key] for key in ("a", "b", "comparison")})
+    results = await _check_links(action.urls)
+    return ChatOut(reply=links_reply(results, 0), intent="action", links=results)
+
+
 @app.post("/api/chat", response_model=ChatOut)
 async def chat(body: ChatIn, request: Request) -> ChatOut:
     if body.scanned_at:
@@ -324,6 +470,13 @@ async def chat(body: ChatIn, request: Request) -> ChatOut:
             raise HTTPException(status_code=409, detail="This scan’s assistant session has expired. Rescan to ask questions about it.")
     else:
         session = await _session(body.session_id)
+
+    action = detect_action(body.message, session.report.domain if session.report else None)
+    if action is not None and action.kind == "rescan":
+        # Send the current address through the normal scan path below.
+        body = body.model_copy(update={"message": f"rescan {session.report.url}"})
+    elif action is not None:
+        return await _run_action(action, session, request)
 
     reply = session.handle(body.message)
     await _persist(body.session_id, session)

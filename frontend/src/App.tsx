@@ -1,15 +1,19 @@
 import { Component, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowRight, Download, RotateCw, Shield, ShieldCheck } from "lucide-react";
-import { resetChat, scanUrl, sendChat } from "./api";
+import { checkLinks, compareSites, openShare, resetChat, scanUrl, sendChat } from "./api";
 import { ChatRail, type Message } from "./components/ChatRail";
 import { EvidenceExplorer, type EvidenceTab } from "./components/FindingsPanel";
+import { Compare } from "./components/Compare";
 import { ApiDocumentation, Learn, Settings } from "./components/Information";
+import { MessageCheck } from "./components/MessageCheck";
 import { Capabilities, ScanForm } from "./components/ScanForm";
 import { RecentScans, ScanLibrary } from "./components/ScanLibrary";
 import { CategoryList, ScoreCard } from "./components/ScoreDial";
+import { ShareButton } from "./components/ShareButton";
 import { currentPage, Shell, type Page } from "./components/Shell";
 import { Terrain } from "./components/Terrain";
-import { exportReport, friendlyError, HISTORY_KEY, MOTION_KEY, motionPreference, newSession, readScans, retainScans, scanTarget, writeScans, type SavedScan } from "./reports";
+import { exportReport, friendlyError, HISTORY_KEY, MOTION_KEY, motionPreference, newSession, readScans, retainScans, scanDate, scanTarget, writeScans, type SavedScan } from "./reports";
+import type { CompareResult, LinkResult, ScannedSite } from "./types";
 
 const Globe = lazy(() => import("./components/Globe"));
 
@@ -35,14 +39,37 @@ export default function App() {
   const [drilldown, setDrilldown] = useState(0);
   const [messages, setMessages] = useState<Message[]>([]);
   const [ambientSession] = useState(newSession);
+  const [toolBusy, setToolBusy] = useState(false);
+  const [links, setLinks] = useState<{ results: LinkResult[]; skipped: number } | null>(null);
+  const [linksError, setLinksError] = useState("");
+  const [comparison, setComparison] = useState<CompareResult | null>(null);
+  const [compareError, setCompareError] = useState("");
+  const [sharedSession, setSharedSession] = useState("");
+  const [sharedError, setSharedError] = useState("");
   const assistant = useRef<HTMLDialogElement>(null);
   const evidenceFocus = useRef(false);
   const resultFocus = useRef(false);
   const operation = useRef(false);
   const scanAbort = useRef<AbortController | null>(null);
   const scanList = useRef(scans);
-  const busy = loading || chatBusy;
+  const busy = loading || chatBusy || toolBusy;
   const report = active?.report ?? null;
+
+  useEffect(() => {
+    // A shared link (/r/<id>) opens that report, read-only, with its own chat session.
+    const id = window.location.pathname.match(/^\/r\/([\w-]{8,32})$/)?.[1];
+    if (!id) return;
+    openShare(id)
+      .then((site) => { setSharedSession(site.session); openScan(site); })
+      .catch((cause) => setSharedError(cause instanceof Error ? cause.message : "This shared report could not be opened."));
+  }, []);
+
+  useEffect(() => {
+    // Once the visitor moves on from a shared report, the address bar should stop claiming otherwise.
+    if (sharedSession && active?.session !== sharedSession && window.location.pathname !== "/") {
+      window.history.replaceState(null, "", `/${window.location.hash}`);
+    }
+  }, [active, sharedSession]);
 
   useEffect(() => {
     function onHash() { setPage(currentPage()); }
@@ -135,6 +162,36 @@ export default function App() {
     }
   }
 
+  async function runLinks(text: string) {
+    if (operation.current) return;
+    operation.current = true;
+    setToolBusy(true);
+    setLinksError("");
+    try { setLinks(await checkLinks(text)); }
+    catch (cause) { setLinksError(cause instanceof Error ? cause.message : "The links could not be checked. Try again."); }
+    finally { operation.current = false; setToolBusy(false); }
+  }
+
+  async function runCompare(first: string, second: string) {
+    if (operation.current) return;
+    let a: string, b: string;
+    try { a = scanTarget(first); b = scanTarget(second); }
+    catch (cause) { setCompareError((cause as Error).message); return; }
+    operation.current = true;
+    setToolBusy(true);
+    setCompareError("");
+    try { setComparison(await compareSites(a, b)); }
+    catch (cause) { setCompareError(cause instanceof Error ? cause.message : "The comparison failed. Try again."); }
+    finally { operation.current = false; setToolBusy(false); }
+  }
+
+  function openSite(site: ScannedSite) { remember({ session: site.session, report: site.report }); }
+
+  function showView(view: "message" | "compare") {
+    assistant.current?.close();
+    navigate(view);
+  }
+
   async function ask(text: string) {
     if (operation.current) return;
     operation.current = true;
@@ -144,7 +201,10 @@ export default function App() {
     setMessages((previous) => [...previous, question]);
     try {
       const answer = await sendChat(active?.session ?? ambientSession, text, next, report?.scanned_at);
-      const message: Message = { id: newSession(), role: "bot", text: answer.reply, intent: answer.intent, source: answer.source, notice: answer.notice };
+      const message: Message = { id: newSession(), role: "bot", text: answer.reply, intent: answer.intent, source: answer.source, notice: answer.notice,
+        sharePath: answer.share_path ?? undefined, view: answer.links ? "message" : answer.compare ? "compare" : undefined };
+      if (answer.links) { setLinks({ results: answer.links, skipped: 0 }); setLinksError(""); }
+      if (answer.compare) { setComparison(answer.compare); setCompareError(""); }
       if (answer.report) {
         remember({ session: next, report: answer.report });
         setMessages([question, message]);
@@ -220,12 +280,15 @@ export default function App() {
           {!report && <Optional><Suspense fallback={<div className="globe globe-loading" aria-hidden="true"/>}><Globe motion={animated}/></Suspense></Optional>}
         </section>
         {storageError && <p className="notice" role="status">{storageError}</p>}
+        {sharedError && <p className="inline-error" role="alert">{sharedError} <a href="/">Scan a website instead</a>.</p>}
         {report && active ? <div className="results" key={active.session}>
           <div className="section-head"><h2 id="scan-result-heading" tabIndex={-1}><ShieldCheck size={22} aria-hidden="true"/>Scan results</h2>
             <div className="section-actions">
               <button type="button" className="button outline" disabled={busy} onClick={() => void runScan(report.url)}><RotateCw size={17} aria-hidden="true"/>Rescan</button>
+              <ShareButton session={active.session} report={report} disabled={busy}/>
               <button type="button" className="button outline" onClick={() => exportReport(report)}><Download size={17} aria-hidden="true"/>Download report</button>
             </div></div>
+          {active.session === sharedSession && <p className="notice" role="status">Shared report, scanned {scanDate(report)}. This is a read-only copy: scan a website above to check another one.</p>}
           <div className="result-lead">
             <ScoreCard report={report} session={active.session} animated={animated}/>
             <section className="assistant-card" aria-labelledby="report-assistant-title">
@@ -241,12 +304,15 @@ export default function App() {
         </div> : null}
         <RecentScans scans={scans} open={openScan} busy={busy}/>
       </div>}
+      {page === "message" && <MessageCheck results={links?.results ?? null} skipped={links?.skipped ?? 0} busy={toolBusy} error={linksError}
+        onCheck={(text) => void runLinks(text)} onOpen={openSite}/>}
+      {page === "compare" && <Compare result={comparison} busy={toolBusy} error={compareError} onCompare={(a, b) => void runCompare(a, b)} onOpen={openSite}/>}
       {page === "history" && <ScanLibrary scans={scans} busy={busy} open={openScan} rescan={(scan) => void runScan(scan.report.url)}/>}
       {page === "learn" && <Learn/>}
       {page === "api" && <ApiDocumentation/>}
       {page === "settings" && <Settings animated={animated} setAnimated={selectMotion} scanCount={scans.length} clear={clearHistory}/>}
     </Shell>
     <ChatRail dialogRef={assistant} messages={messages} busy={busy} report={report} onSend={(text) => void ask(text)}
-      onClear={() => void clearChat()} onEvidence={showEvidence}/>
+      onClear={() => void clearChat()} onEvidence={showEvidence} onView={showView}/>
   </div>;
 }

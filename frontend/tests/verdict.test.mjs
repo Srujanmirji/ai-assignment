@@ -1,6 +1,6 @@
 import { deepEqual, equal, match, ok } from "node:assert/strict";
 import test from "node:test";
-import { byUrgency, categoryTone, findingTone, friendlyError, followUps, groupByDomain, verdict } from "../src/reports.ts";
+import { byUrgency, categoryTone, findingTone, friendlyError, followUps, groupByDomain, shareUrl, sortLinkResults, topIssues, verdict } from "../src/reports.ts";
 
 const finding = (id, status, category = "transport") => ({ id, status, category, label: id, points: 0, max_points: 3, evidence: "", recommendation: "" });
 const report = (findings, issues = [], extra = {}) => ({ reachable: true, findings, issues, ...extra });
@@ -44,4 +44,20 @@ test("followUps suggest next questions that fit the result and skip ones already
   ok(followUps(withGaps, []).includes("Why couldn't some checks run?"));
   ok(!followUps(withIssues, ["which problem matters most?"]).includes("Which problem matters most?"));
   ok(followUps(withIssues, []).length <= 3);
+});
+
+test("link results list the riskiest site first and failures last", () => {
+  const ok = (url, score) => ({ url, ok: true, report: { score } });
+  const failed = { url: "bad", ok: false, error: "x" };
+  deepEqual(sortLinkResults([ok("a", 90), failed, ok("b", 40), ok("c", 70)]).map((r) => r.url), ["b", "c", "a", "bad"]);
+});
+
+test("topIssues names the most serious problems first", () => {
+  const issues = [{ label: "Terms", severity: "low" }, { label: "TLS", severity: "high" }, { label: "CSP", severity: "medium" }];
+  deepEqual(topIssues({ issues }, 2), ["TLS", "CSP"]);
+  deepEqual(topIssues({ issues: [] }, 2), []);
+});
+
+test("a shared link is the page origin plus the path the server gave", () => {
+  equal(shareUrl("/r/abc123", "https://trust-analyzer.vercel.app"), "https://trust-analyzer.vercel.app/r/abc123");
 });

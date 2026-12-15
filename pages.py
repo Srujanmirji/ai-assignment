@@ -47,16 +47,19 @@ To ask a question or report a problem, see the <a href="/contact">contact page</
 <p>This policy explains what Trust Analyzer does with data when you use the website at trust-analyzer.vercel.app. We collect no
 accounts, no email addresses and no payment details, and we set no cookies.</p>
 <h2>What you give us</h2>
-<p>The website addresses you scan and the questions you type into the assistant. The scanner requests the public pages of the
+<p>The website addresses you scan, the questions you type into the assistant, and any message text you paste into "Check a message".
+Pasted text is used only to find its links (up to five, which are then scanned) and is not kept. The scanner requests the public pages of the
 website you name (its home page, policy pages and security headers) and looks up public records such as DNS and domain registration.</p>
 <h2>What we keep, and for how long</h2>
 <ul>
 <li><strong>Chat sessions.</strong> The latest scan report and recent chat messages are kept on our server for up to one hour, so
 the assistant can answer follow-up questions, then deleted automatically. They are stored in Upstash Redis.</li>
+<li><strong>Shared reports.</strong> If you choose "Share link", the scan report (public information about the scanned website) is
+stored for 30 days under a random address, and anyone with that address can read it. Nothing about you is stored with it.</li>
 <li><strong>Your scan history.</strong> Saved scans live only in your own browser storage (up to 50 scans for 30 days). We cannot
 see them. You can clear them in Settings.</li>
 <li><strong>Usage limits.</strong> To stop one visitor using up the AI allowance, we count AI answers against your IP address for
-a short window (10 minutes to 1 hour). The count expires on its own and is not linked to anything else.</li>
+a short window (10 minutes to 1 hour, or a day for the overall limits). The count expires on its own and is not linked to anything else.</li>
 <li><strong>Operational logs.</strong> Server logs record a request ID, the route, the status code and how long the request took.
 We do not write the addresses you scan or your messages to our own logs.</li>
 </ul>

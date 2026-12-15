@@ -67,3 +67,21 @@ def no_real_analyst(monkeypatch):
             return None
 
     monkeypatch.setattr(app, "analyst", Off(), raising=False)
+
+
+@pytest.fixture(autouse=True)
+def fresh_rate_limit():
+    """The app's per-client request budget is shared by every test in the process; start each test with it full."""
+    import app
+    from runtime import ApiBoundary
+
+    def reset() -> None:
+        layer = getattr(app.app, "middleware_stack", None)
+        while layer is not None and not isinstance(layer, ApiBoundary):
+            layer = getattr(layer, "app", None)
+        if layer is not None:
+            layer.clients.clear()
+
+    reset()
+    yield
+    reset()
