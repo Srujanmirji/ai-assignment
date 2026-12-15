@@ -19,12 +19,13 @@ from fastapi.openapi.docs import (
     get_swagger_ui_html,
     get_swagger_ui_oauth2_redirect_html,
 )
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from analyst import Analyst
 from narrator import ChatSession, extract_url
+import pages
 from persistence import AiBudget, redis_from_env
 from runtime import Admission, ApiBoundary, Busy
 from safety import UnsafeUrl, safe_fetch, validate_url
@@ -217,6 +218,16 @@ async def index() -> FileResponse:
     raise HTTPException(status_code=500, detail="No frontend build found")
 
 
+def _policy_page(kind: str):
+    async def serve() -> HTMLResponse:
+        return HTMLResponse(pages.render(kind))
+    return serve
+
+
+for _kind in pages.PAGES:
+    app.add_api_route(f"/{_kind}", _policy_page(_kind), methods=["GET"], include_in_schema=False)
+
+
 @app.get("/api/health")
 async def health() -> JSONResponse:
     return JSONResponse({"status": "ok", "version": app.version, "frontend": (DIST / "index.html").exists()})
@@ -295,7 +306,7 @@ async def reset_chat(body: ChatResetIn) -> Response:
     return Response(status_code=204)
 
 
-async def _ask_analyst(report: Report, question: str, history: list[tuple[str, str]]) -> str | None:
+async def _ask_analyst(report: Report | None, question: str, history: list[tuple[str, str]]) -> str | None:
     """The Groq analyst's answer, or None so the rule-based reply is used instead."""
     try:
         async with asyncio.timeout(20):
@@ -317,7 +328,7 @@ async def chat(body: ChatIn, request: Request) -> ChatOut:
     reply = session.handle(body.message)
     await _persist(body.session_id, session)
     if reply is not None:
-        if session.report is None or reply.intent == "help" or not reply.allow_analysis:
+        if reply.intent == "help" or not reply.allow_analysis:
             return ChatOut(reply=reply.text, intent=reply.intent)
         question = body.message.strip()
         report_context = session.report

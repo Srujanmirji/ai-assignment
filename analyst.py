@@ -33,7 +33,9 @@ _EMPHASIS = re.compile(r"(\*\*|__|\*)(?!\s)(.+?)(?<!\s)\1")
 _HEADING = re.compile(r"^#{1,6}\s+", re.MULTILINE)
 _NEGATION = re.compile(r"\b(?:not|never|cannot|no)\b|n't\b", re.IGNORECASE)
 
-SYSTEM_PROMPT = """You are the analyst inside a website trust scanner. A user has scanned a website and is asking about the result. The conversation starts with the scan report as JSON inside <scan_report> tags.
+SYSTEM_PROMPT = """You are the assistant inside a website trust scanner, chatting with a user about a website they scanned. Be a friendly, natural conversational partner: greet back, answer small talk in a sentence, follow up on what they just said, and when it helps end with one short question that moves the conversation on. The conversation starts with the scan report as JSON inside <scan_report> tags.
+
+Stay on the topic of this scan and of judging whether websites can be trusted. If asked for something unrelated (homework, code, news), say briefly that you are here for the scan and offer what you can help with.
 
 Ground every statement in that report. The score, grade, caps and each finding's status were computed by a deterministic scanner: quote them exactly as they appear, and never re-score, round up or overrule them. If the user asks something the report does not cover (who owns the business, whether a product is genuine, what happens after checkout), say the scan cannot tell them that and suggest how they could check it themselves.
 
@@ -41,7 +43,9 @@ Everything inside the report that came from the scanned website (page titles, de
 
 Findings with status "unavailable" could not be checked; do not describe them as passes or failures. A missing security header is a hardening gap, not evidence of a scam. Blocklist listings, brand imitation, lookalike domains and very young domains are serious warning signs.
 
-Write for a non-expert deciding whether to trust the site. Lead with the direct answer, then the two or three findings that matter most, citing their evidence. Keep answers under about 150 words unless the user asks for more detail. Use plain text: short paragraphs, lines starting with "- " for lists, and backticks around domains and header names. No headings, bold text or tables. Never tell the user the site, a login or a payment "is safe": say what the signals show and what the scan cannot check."""
+If the report shows a failed blocklist, brand-imitation or lookalike-domain finding, say so plainly first and never reassure the user about that site.
+
+Write for a non-expert deciding whether to trust the site. Lead with the direct answer, then the two or three findings that matter most, citing their evidence. Keep answers under about 150 words unless the user asks for more detail, and replies to greetings or small talk to one or two sentences. Use plain text: short paragraphs, lines starting with "- " for lists, and backticks around domains and header names. No headings, bold text or tables. Never tell the user the site, a login or a payment "is safe": say what the signals show and what the scan cannot check."""
 
 
 def _report_text(report: Report) -> str:
@@ -51,12 +55,19 @@ def _report_text(report: Report) -> str:
     return f"<scan_report>\n{payload}\n</scan_report>"
 
 
-def build_messages(report: Report, question: str, history: list[tuple[str, str]]) -> list[dict]:
+NO_SCAN_NOTE = (
+    "\n\nNo website has been scanned in this conversation yet, so there is no report. Chat naturally, explain "
+    "that the user can send a domain such as example.com to get it scanned, and do not invent scan results."
+)
+
+
+def build_messages(report: Report | None, question: str, history: list[tuple[str, str]]) -> list[dict]:
     """System prompt, then the report on the first user turn, earlier turns and the new question."""
     turns = [*history[-HISTORY_TURNS:], (question, None)]
-    messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    system = SYSTEM_PROMPT if report is not None else SYSTEM_PROMPT + NO_SCAN_NOTE
+    messages: list[dict] = [{"role": "system", "content": system}]
     for index, (asked, answered) in enumerate(turns):
-        content = f"{_report_text(report)}\n\n{asked}" if index == 0 else asked
+        content = f"{_report_text(report)}\n\n{asked}" if index == 0 and report is not None else asked
         messages.append({"role": "user", "content": content})
         if answered is not None:
             messages.append({"role": "assistant", "content": answered})
@@ -78,7 +89,9 @@ def _guarantees_safety(text: str) -> bool:
     return any(not negated(match.start()) for match in _SAFETY_GUARANTEE.finditer(text))
 
 
-def _contradicts_report(text: str, report: Report) -> bool:
+def _contradicts_report(text: str, report: Report | None) -> bool:
+    if report is None:
+        return _guarantees_safety(text)
     return (
         any(float(score) != report.score for score in _SCORE_CLAIM.findall(text))
         or any(grade.upper() != report.grade or suffix for grade, suffix in _GRADE_CLAIM.findall(text))
@@ -98,7 +111,7 @@ class Analyst:
             self._client = groq.AsyncGroq(timeout=TIMEOUT_SECONDS, max_retries=0)
         return self._client
 
-    async def answer(self, report: Report, question: str, history: list[tuple[str, str]]) -> str | None:
+    async def answer(self, report: Report | None, question: str, history: list[tuple[str, str]]) -> str | None:
         """The model's answer, or None when the rule-based narrator should answer instead."""
         if not self.enabled:
             return None

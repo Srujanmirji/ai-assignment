@@ -160,7 +160,8 @@ class ChatSession:
                     "to start a separate scan.", "help",
                 )
         if self.report is None:
-            return Reply("I have not scanned anything yet. Send a domain like `example.com` and I will start.")
+            return Reply("I have not scanned anything yet. Send a domain like `example.com` and I will start.",
+                         allow_analysis=True)
 
         # An address is a question about contact; "legal@" or "privacy@" inside it is not a topic.
         lower = _EMAIL_RE.sub(" email ", lower)
@@ -176,14 +177,15 @@ class ChatSession:
             if _GREETING_RE.search(lower):
                 return Reply(
                     f"Ready. Current report: {self.report.domain} scored {self.report.score}/100. "
-                    "Ask about the evidence or what affected its score."
+                    "Ask about the evidence or what affected its score.",
+                    allow_analysis=True,
                 )
             # No keyword topic: still a question about this scan, so the analyst may answer from the report.
             # The text below is what the user sees when the analyst is unavailable.
             return Reply(
                 f"I can explain the scan of {self.report.domain}. Try `why the score`, `issues`, "
                 "`redirects`, `reputation`, or `is it safe?`",
-                allow_analysis=self.report.reachable and not any(_confirmed_risks(self.report)),
+                allow_analysis=True,
             )
         self._last_topic = intent
         return Reply(
