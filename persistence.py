@@ -72,21 +72,22 @@ def redis_from_env() -> RedisStore | None:
 
 
 class AiBudget:
-    """Caps AI answers per visitor and overall so one person cannot spend the whole Groq quota.
+    """Caps an action per visitor and overall (default: AI answers, so one person cannot spend the whole Groq quota).
 
     Counts live in Redis when available (shared by every instance), otherwise per process.
     Fails open on Redis errors: the answer is then limited only by Groq's own rate limit.
     """
 
-    def __init__(self, redis: RedisStore | None, *, per_visitor: int = 8, visitor_window: int = 600,
+    def __init__(self, redis: RedisStore | None, *, scope: str = "ai", per_visitor: int = 8, visitor_window: int = 600,
                  overall: int = 120, overall_window: int = 3600) -> None:
         self.redis = redis
+        self.scope = scope  # keeps separate budgets apart in a shared Redis
         self.limits = (("visitor", per_visitor, visitor_window), ("overall", overall, overall_window))
         self._local: dict[str, tuple[float, int]] = {}
 
     async def _hit(self, key: str, window: int) -> int:
         if self.redis is not None:
-            used = await self.redis.count(f"ai:{key}", window)
+            used = await self.redis.count(f"{self.scope}:{key}", window)
             if used is not None:
                 return used
         now = monotonic()

@@ -1,4 +1,4 @@
-import type { Finding, Report } from "./types";
+import type { Finding, LinkResult, Report } from "./types";
 
 export interface SavedScan {
   report: Report;
@@ -185,4 +185,24 @@ export function followUps(report: Pick<Report, "findings">, asked: string[]): st
   ];
   const done = new Set(asked.map((question) => question.trim().toLowerCase()));
   return candidates.filter((question) => !done.has(question.toLowerCase())).slice(0, 3);
+}
+
+const SEVERITY_RANK: Record<string, number> = { high: 0, medium: 1, low: 2 };
+
+/** Message-check results: the riskiest site first so it is read first, sites that could not be scanned last. */
+export function sortLinkResults(results: LinkResult[]): LinkResult[] {
+  const score = (result: LinkResult) => (result.ok && result.report ? result.report.score : Number.POSITIVE_INFINITY);
+  return [...results].sort((a, b) => score(a) - score(b));
+}
+
+/** Labels of the most serious problems the scan found, worst first. */
+export function topIssues(report: Pick<Report, "issues">, count: number): string[] {
+  return [...report.issues]
+    .sort((a, b) => (SEVERITY_RANK[a.severity] ?? 3) - (SEVERITY_RANK[b.severity] ?? 3))
+    .slice(0, count)
+    .map(({ label }) => label);
+}
+
+export function shareUrl(path: string, origin: string): string {
+  return `${origin}${path}`;
 }

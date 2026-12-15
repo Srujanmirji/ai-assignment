@@ -451,6 +451,11 @@ def extract_url(text: str) -> str | None:
     return match.group(0).rstrip(_TRAILING_PUNCT) if match else None
 
 
+def find_urls(text: str) -> list[str]:
+    """Every URL or domain mentioned in the text, in order, without trailing punctuation."""
+    return [match.group(0).rstrip(_TRAILING_PUNCT) for match in _URL_RE.finditer(text or "")]
+
+
 def _looks_like_url(text: str) -> bool:
     """True when the whole text is a URL or domain."""
     return bool(_URL_RE.fullmatch((text or "").strip()))

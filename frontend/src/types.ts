@@ -101,6 +101,29 @@ export interface Report {
   verified_count: number;
 }
 
+/** A scanned site plus the chat session already holding its report. */
+export interface ScannedSite { report: Report; session: string }
+
+export interface LinkResult {
+  url: string;
+  ok: boolean;
+  error?: string;
+  kind?: string;
+  report?: Report;
+  session?: string;
+}
+
+export interface Comparison {
+  winner: "a" | "b" | "tie";
+  summary: string;
+  categories: { id: string; label: string; edge: "a" | "b" | "tie";
+    a: { earned: number; available: number }; b: { earned: number; available: number } }[];
+  differences: { id: string; label: string; category: string; max_points: number;
+    a: { status: CheckStatus; points: number }; b: { status: CheckStatus; points: number } }[];
+}
+
+export interface CompareResult { a: ScannedSite; b: ScannedSite; comparison: Comparison }
+
 export interface ChatReply {
   reply: string;
   intent: string;
@@ -109,4 +132,9 @@ export interface ChatReply {
   source?: "ai" | "rules";
   /** Why a built-in answer was used when an AI answer was expected (usage limit). */
   notice?: string | null;
+  /** Results of checking every link in a pasted message. */
+  links?: LinkResult[] | null;
+  compare?: CompareResult | null;
+  /** Path of a freshly made shareable report, such as /r/abc123. */
+  share_path?: string | null;
 }

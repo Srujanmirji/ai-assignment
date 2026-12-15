@@ -23,6 +23,11 @@ export function ApiDocumentation() {
       <h2>Analyze a website</h2><p>Send a public HTTP or HTTPS URL to <code>POST /api/scan</code>. The response contains scores, findings, and the evidence behind them.</p>
       <pre>{'POST /api/scan\nContent-Type: application/json\n\n{ "url": "https://example.com" }'}</pre>
       <h2>Ask about a scan</h2><p>Pass the same <code>session_id</code> to <code>POST /api/scan</code> and <code>POST /api/chat</code> to ask about that report.</p>
+      <h2>Check the links in a message</h2><p><code>POST /api/links</code> takes the text of a message and scans up to five sites it links to. Each result includes its own <code>session</code> for follow-up questions.</p>
+      <pre>{'POST /api/links\n\n{ "text": "Your parcel is held: https://example.com/pay" }'}</pre>
+      <h2>Compare two websites</h2><p><code>POST /api/compare</code> scans both and returns the two reports with a category-by-category comparison.</p>
+      <pre>{'POST /api/compare\n\n{ "a": "example.com", "b": "example.org" }'}</pre>
+      <h2>Share a report</h2><p><code>POST /api/share</code> with the <code>session_id</code> and <code>scanned_at</code> of a scan returns a short path such as <code>/r/abc123</code>. <code>GET /api/share/&#123;id&#125;</code> returns that report for 30 days.</p>
       <div className="info-actions"><a className="button primary" href="/docs" target="_blank" rel="noreferrer">Open interactive docs <ArrowUpRight size={17}/></a><a className="button outline" href="/openapi.json" target="_blank" rel="noreferrer">OpenAPI schema <ArrowUpRight size={17}/></a></div>
     </div>
   </section>;

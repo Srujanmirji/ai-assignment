@@ -1,9 +1,11 @@
 import { useRef } from "react";
 import type { ReactNode } from "react";
-import { BookOpen, Braces, Clock3, Menu, ScanLine, Settings2, Shield, X } from "lucide-react";
+import { BookOpen, Braces, Clock3, MailWarning, Menu, Scale, ScanLine, Settings2, Shield, X } from "lucide-react";
 
 export const pages = [
   { id: "analyze", label: "Analyze", icon: ScanLine },
+  { id: "message", label: "Check a message", icon: MailWarning },
+  { id: "compare", label: "Compare", icon: Scale },
   { id: "history", label: "Scan History", icon: Clock3 },
   { id: "learn", label: "Learn", icon: BookOpen },
   { id: "api", label: "API Documentation", icon: Braces },

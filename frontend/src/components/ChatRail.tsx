@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, Check, Copy, Shield, Trash2, X } from "lucide-react";
-import { followUps } from "../reports";
+import { followUps, shareUrl } from "../reports";
 import type { Report } from "../types";
 import type { EvidenceTab } from "./FindingsPanel";
 
@@ -11,6 +11,10 @@ export interface Message {
   intent?: string;
   source?: "ai" | "rules";
   notice?: string | null;
+  /** A shareable report link the assistant just made. */
+  sharePath?: string;
+  /** A results page the assistant filled in, so the user can open it. */
+  view?: "message" | "compare";
 }
 
 const prompts = [
@@ -35,6 +39,16 @@ function MessageBody({ text }: { text: string }) {
     </p>)}</div>;
 }
 
+function ShareLink({ path }: { path: string }) {
+  const url = shareUrl(path, window.location.origin);
+  const [copied, setCopied] = useState(false);
+  async function copy() {
+    try { await navigator.clipboard.writeText(url); setCopied(true); } catch { setCopied(false); }
+  }
+  return <p className="msg-share small"><a href={url}>{url}</a>
+    <button type="button" className="text-link" onClick={() => void copy()}>{copied ? "Copied" : "Copy link"}</button></p>;
+}
+
 function FollowUps({ report, messages, busy, submit }: {
   report: Report | null; messages: Message[]; busy: boolean; submit: (text: string) => void;
 }) {
@@ -53,7 +67,7 @@ function Prompts({ report, busy, submit }: { report: Report | null; busy: boolea
     <button type="button" className="chip" key={prompt} disabled={busy} onClick={() => submit(prompt)}>{prompt}</button>)}</div>;
 }
 
-export function ChatRail({ dialogRef, messages, busy, report, onSend, onClear, onEvidence }: {
+export function ChatRail({ dialogRef, messages, busy, report, onSend, onClear, onEvidence, onView }: {
   dialogRef: React.RefObject<HTMLDialogElement | null>;
   messages: Message[];
   busy: boolean;
@@ -61,6 +75,7 @@ export function ChatRail({ dialogRef, messages, busy, report, onSend, onClear, o
   onSend: (text: string) => void;
   onClear: () => void;
   onEvidence: (tab: EvidenceTab, category?: string) => void;
+  onView: (view: "message" | "compare") => void;
 }) {
   const [value, setValue] = useState("");
   const [copied, setCopied] = useState("");
@@ -105,9 +120,12 @@ export function ChatRail({ dialogRef, messages, busy, report, onSend, onClear, o
       {messages.map((message) => {
         const reference = report && message.intent ? references[message.intent] : undefined;
         return <article key={message.id} className={`msg msg-${message.role}`} aria-label={message.role === "user" ? "You" : "Assistant"}>
-          <span className="msg-intent">{message.role === "user" ? "You" : message.source === "ai" ? "AI analyst" : message.intent === "error" ? "Assistant" : "Built-in answer"}</span>
+          <span className="msg-intent">{message.role === "user" ? "You" : message.source === "ai" ? "AI analyst" : message.intent === "error" ? "Assistant" : message.intent === "action" ? "Assistant action" : "Built-in answer"}</span>
           <MessageBody text={message.text}/>
           {message.notice && <p className="msg-notice small">{message.notice}</p>}
+          {message.sharePath && <ShareLink path={message.sharePath}/>}
+          {message.view && <button type="button" className="text-link" onClick={() => onView(message.view!)}>
+            {message.view === "compare" ? "View the full comparison" : "View all link results"} <ArrowRight size={14}/></button>}
           {message.role === "bot" && <div className="msg-actions">
             {reference && <button type="button" className="text-link" onClick={() => onEvidence(reference.tab, reference.category)}>View supporting evidence <ArrowRight size={14}/></button>}
             <button type="button" className="icon-button" aria-label={copied === message.id ? "Response copied" : "Copy response"} onClick={() => void copy(message)}>{copied === message.id ? <Check size={17}/> : <Copy size={17}/>}</button>
