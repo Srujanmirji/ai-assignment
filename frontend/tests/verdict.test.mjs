@@ -67,3 +67,9 @@ test("sortLinkResults does not reorder the array it is given", () => {
   sortLinkResults(input);
   deepEqual(input.map((r) => r.url), ["a", "b"]);
 });
+
+test("topIssues does not reorder the report's issues", () => {
+  const issues = [{ label: "Terms", severity: "low" }, { label: "TLS", severity: "high" }];
+  topIssues({ issues }, 2);
+  deepEqual(issues.map((i) => i.label), ["Terms", "TLS"]);
+});
