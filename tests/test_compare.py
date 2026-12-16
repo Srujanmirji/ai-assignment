@@ -40,3 +40,7 @@ def test_category_rows_show_each_side_and_who_is_ahead(report):
 
 def test_identical_reports_have_no_differences(report):
     assert compare_reports(report, copy.deepcopy(report))["differences"] == []
+
+
+def test_the_second_site_can_win(report):
+    assert compare_reports(report, variant(report, report.score + 1, "A"))["winner"] == "b"
