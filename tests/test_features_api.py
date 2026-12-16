@@ -128,3 +128,7 @@ def test_chat_can_rescan_the_current_site(client, patched_scan):
     scanned = client.post("/api/scan", json={"url": "example.com", "session_id": "ca4"}).json()
     body = ask(client, "ca4", scanned, "rescan")
     assert body["report"]["domain"] == "example.com"
+
+
+def test_links_endpoint_rejects_oversized_text(client, patched_scan):
+    assert client.post("/api/links", json={"text": "a" * 4001}).status_code == 422
