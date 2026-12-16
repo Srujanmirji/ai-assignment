@@ -6,6 +6,14 @@ An evidence-first trust scanner for public websites, with a React dashboard and 
 
 Enter a domain and it inspects transport and TLS, security headers, crawled policy and contact pages, keyless reputation sources, the redirect chain, and URL-level impersonation signals. Every finding carries the evidence it was based on, and checks that could not run are reported as unavailable and excluded from the score instead of being counted against the site.
 
+## Features
+
+- Scan a website and read the evidence behind its score
+- Paste a text or email and scan every link in it (up to five)
+- Compare two websites side by side
+- Share a report with a link that works for 30 days
+- Ask the assistant about a scan, or tell it to rescan, compare or share
+
 ## Run
 
 ```bash
