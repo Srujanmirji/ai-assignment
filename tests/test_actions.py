@@ -48,3 +48,7 @@ def test_several_links_without_comparing_words_are_all_checked():
 @pytest.mark.parametrize("message", ["why the score", "is example.org safe?", "hello", "scan example.org"])
 def test_everything_else_is_left_to_the_normal_chat(message):
     assert detect_action(message, "example.com") is None
+
+
+def test_a_long_question_that_mentions_sharing_is_not_an_action():
+    assert detect_action("does this website share my personal data with advertisers or anyone else", "example.com") is None
