@@ -47,3 +47,11 @@ def test_reply_explains_a_link_that_could_not_be_scanned():
     from links import links_reply
     reply = links_reply([{"url": "http://bad.example", "ok": False, "error": "refused"}], 0)
     assert "`http://bad.example`: could not be scanned (refused)" in reply
+
+
+def test_reply_singles_out_the_lowest_scoring_risky_site():
+    from links import links_reply
+    def result(domain, score, grade):
+        return {"url": domain, "ok": True, "report": {"domain": domain, "score": score, "grade": grade}}
+    reply = links_reply([result("fine.example", 90, "A"), result("shady.example", 20, "F")], 0)
+    assert "Treat `shady.example` with the most caution" in reply
