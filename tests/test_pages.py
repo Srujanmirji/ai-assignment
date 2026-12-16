@@ -51,3 +51,8 @@ def test_legal_pages_show_their_update_date(kind: str) -> None:
 def test_privacy_policy_explains_shared_reports() -> None:
     text = client.get("/privacy").text
     assert "Shared reports" in text and "30 days" in text
+
+
+def test_policy_pages_are_not_part_of_the_api_schema() -> None:
+    paths = client.get("/openapi.json").json()["paths"]
+    assert not {f"/{kind}" for kind in KINDS} & set(paths)
