@@ -55,6 +55,10 @@ The decorative globe uses Natural Earth land geometry distributed by World Atlas
 | `reputation.py` | RDAP domain age, Cloudflare, Quad9, Spamhaus DBL, SURBL |
 | `narrator.py` | Deterministic chat answers over the last scan |
 | `app.py` | FastAPI endpoints and static hosting |
+| `analyst.py` | Groq-written chat answers grounded in the scan report |
+| `actions.py`, `links.py`, `compare.py`, `share.py` | Chat actions, message link check, comparison, shareable reports |
+| `persistence.py` | Optional Upstash Redis storage and per-visitor usage limits |
+| `pages.py` | About, privacy, terms and contact pages |
 | `frontend/` | React and TypeScript dashboard (Vite), built into `static/dist` |
 | `tests/` | pytest suite for safety, scoring, crawling, narration and the API |
 
