@@ -21,3 +21,7 @@ def test_caps_how_many_sites_are_scanned():
 @pytest.mark.parametrize("text", ["", "no links here at all", "version 3.2 released"])
 def test_text_without_links_gives_nothing(text):
     assert extract_links(text) == []
+
+
+def test_www_and_bare_host_count_as_one_site():
+    assert extract_links("https://www.example.net/a then example.net/b") == ["https://www.example.net/a"]
