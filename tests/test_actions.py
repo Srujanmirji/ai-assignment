@@ -57,3 +57,8 @@ def test_a_long_question_that_mentions_sharing_is_not_an_action():
 def test_three_links_are_checked_even_if_the_message_says_which():
     action = detect_action("which is real: a.example.com b.example.org c.example.net", None)
     assert action is not None and action.kind == "links" and len(action.urls) == 3
+
+
+@pytest.mark.parametrize("message", ["", "   ", "?!"])
+def test_empty_messages_trigger_nothing(message):
+    assert detect_action(message, "example.com") is None
