@@ -40,3 +40,11 @@ Run ingress checks for request body limits, authenticated audience where appropr
 - A worker admits four distinct scans and eight auxiliary operations at once. Request deadlines and per-peer admission are documented in [SECURITY_AUDIT.md](SECURITY_AUDIT.md). Add gateway limits for distributed traffic or shared NATs. Multi-worker chat needs shared state or a routing strategy.
 - Browser history stores up to 50 reports for 30 days and prunes on access. The Settings clear action removes local reports. Server chat context is memory-only, expires after one hour, and can disappear earlier on capacity eviction or restart. Clients should use a random 128-bit session token only when they need context continuity. Downloaded reports remain under the user's control.
 - Use rollback to a known application image and matching static assets. Preserve no browser history server-side during deployment.
+
+## Vercel
+
+The app deploys to Vercel as a FastAPI project. Dependencies are read from `pyproject.toml`; keep them in step with `requirements.txt`. Rebuild `static/dist` first if the frontend changed, then run:
+
+```bash
+vercel deploy --prod
+```
