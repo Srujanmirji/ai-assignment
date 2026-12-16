@@ -48,3 +48,15 @@ The app deploys to Vercel as a FastAPI project. Dependencies are read from `pypr
 ```bash
 vercel deploy --prod
 ```
+
+### Shared state and limits
+
+On Vercel, consecutive requests can reach different instances. Connect Upstash for Redis from the Vercel Marketplace so chat sessions, shared reports and usage limits are shared between them. The app reads `KV_REST_API_URL` and `KV_REST_API_TOKEN` (or `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`) and falls back to per-process memory without them.
+
+| Data or limit | Value |
+| --- | --- |
+| Chat session | 1 hour |
+| Shared report | 30 days |
+| AI answers per visitor | 8 per 10 minutes |
+| AI answers overall | 120 per hour |
+| Share links per visitor | 20 per hour |
