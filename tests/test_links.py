@@ -41,3 +41,9 @@ def test_reply_uses_singular_wording_for_one_skipped_link():
     from links import links_reply
     results = [{"url": "a", "ok": False, "error": "blocked"}]
     assert "1 more link was not checked" in links_reply(results, 1)
+
+
+def test_reply_explains_a_link_that_could_not_be_scanned():
+    from links import links_reply
+    reply = links_reply([{"url": "http://bad.example", "ok": False, "error": "refused"}], 0)
+    assert "`http://bad.example`: could not be scanned (refused)" in reply
