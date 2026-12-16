@@ -29,3 +29,9 @@ def test_www_and_bare_host_count_as_one_site():
 
 def test_hosts_are_matched_case_insensitively():
     assert len(extract_links("Example.NET/a and example.net/b")) == 1
+
+
+def test_reply_says_how_many_links_were_left_out():
+    from links import links_reply
+    results = [{"url": "a", "ok": False, "error": "blocked"}]
+    assert "3 more links were not checked" in links_reply(results, 3)
