@@ -25,3 +25,7 @@ def test_text_without_links_gives_nothing(text):
 
 def test_www_and_bare_host_count_as_one_site():
     assert extract_links("https://www.example.net/a then example.net/b") == ["https://www.example.net/a"]
+
+
+def test_hosts_are_matched_case_insensitively():
+    assert len(extract_links("Example.NET/a and example.net/b")) == 1
