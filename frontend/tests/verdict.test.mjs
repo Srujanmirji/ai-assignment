@@ -73,3 +73,7 @@ test("topIssues does not reorder the report's issues", () => {
   topIssues({ issues }, 2);
   deepEqual(issues.map((i) => i.label), ["Terms", "TLS"]);
 });
+
+test("followUps treats a partial check as a problem worth asking about", () => {
+  ok(followUps({ findings: [{ status: "partial" }] }, []).includes("Which problem matters most?"));
+});
