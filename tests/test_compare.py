@@ -36,3 +36,7 @@ def test_category_rows_show_each_side_and_who_is_ahead(report):
     other = variant(report, 60, "C", tls=("fail", 0))
     transport = next(c for c in compare_reports(report, other)["categories"] if c["id"] == "transport")
     assert transport["edge"] == "a" and transport["a"]["earned"] > transport["b"]["earned"]
+
+
+def test_identical_reports_have_no_differences(report):
+    assert compare_reports(report, copy.deepcopy(report))["differences"] == []
