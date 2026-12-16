@@ -35,3 +35,9 @@ def test_reply_says_how_many_links_were_left_out():
     from links import links_reply
     results = [{"url": "a", "ok": False, "error": "blocked"}]
     assert "3 more links were not checked" in links_reply(results, 3)
+
+
+def test_reply_uses_singular_wording_for_one_skipped_link():
+    from links import links_reply
+    results = [{"url": "a", "ok": False, "error": "blocked"}]
+    assert "1 more link was not checked" in links_reply(results, 1)
