@@ -46,3 +46,8 @@ def test_unknown_page_is_still_a_404() -> None:
 @pytest.mark.parametrize("kind", ["privacy", "terms"])
 def test_legal_pages_show_their_update_date(kind: str) -> None:
     assert "Last updated" in client.get(f"/{kind}").text
+
+
+def test_privacy_policy_explains_shared_reports() -> None:
+    text = client.get("/privacy").text
+    assert "Shared reports" in text and "30 days" in text
