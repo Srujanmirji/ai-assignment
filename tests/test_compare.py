@@ -44,3 +44,8 @@ def test_identical_reports_have_no_differences(report):
 
 def test_the_second_site_can_win(report):
     assert compare_reports(report, variant(report, report.score + 1, "A"))["winner"] == "b"
+
+
+def test_a_one_point_gap_is_singular(report):
+    summary = compare_reports(report, variant(report, report.score - 1, report.grade))["summary"]
+    assert "1 point ahead" in summary
