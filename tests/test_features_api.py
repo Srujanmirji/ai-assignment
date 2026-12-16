@@ -136,3 +136,8 @@ def test_links_endpoint_rejects_oversized_text(client, patched_scan):
 
 def test_compare_needs_both_sites(client, patched_scan):
     assert client.post("/api/compare", json={"a": "example.com"}).status_code == 422
+
+
+def test_share_refuses_an_unknown_session(client, patched_scan):
+    res = client.post("/api/share", json={"session_id": "never-existed", "scanned_at": "now"})
+    assert res.status_code == 409
