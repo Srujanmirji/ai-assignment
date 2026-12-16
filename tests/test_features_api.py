@@ -132,3 +132,7 @@ def test_chat_can_rescan_the_current_site(client, patched_scan):
 
 def test_links_endpoint_rejects_oversized_text(client, patched_scan):
     assert client.post("/api/links", json={"text": "a" * 4001}).status_code == 422
+
+
+def test_compare_needs_both_sites(client, patched_scan):
+    assert client.post("/api/compare", json={"a": "example.com"}).status_code == 422
