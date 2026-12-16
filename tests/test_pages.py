@@ -41,3 +41,18 @@ def test_privacy_policy_discloses_the_third_parties_the_app_really_uses() -> Non
 
 def test_unknown_page_is_still_a_404() -> None:
     assert client.get("/privacy-policy-of-someone-else").status_code == 404
+
+
+@pytest.mark.parametrize("kind", ["privacy", "terms"])
+def test_legal_pages_show_their_update_date(kind: str) -> None:
+    assert "Last updated" in client.get(f"/{kind}").text
+
+
+def test_privacy_policy_explains_shared_reports() -> None:
+    text = client.get("/privacy").text
+    assert "Shared reports" in text and "30 days" in text
+
+
+def test_policy_pages_are_not_part_of_the_api_schema() -> None:
+    paths = client.get("/openapi.json").json()["paths"]
+    assert not {f"/{kind}" for kind in KINDS} & set(paths)

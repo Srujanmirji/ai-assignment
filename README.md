@@ -1,8 +1,18 @@
 # AI Website Trust Analyzer Chatbot
 
+**Live demo:** https://trust-analyzer.vercel.app
+
 An evidence-first trust scanner for public websites, with a React dashboard and a rule-based assistant. The scanner and default assistant need no API keys.
 
 Enter a domain and it inspects transport and TLS, security headers, crawled policy and contact pages, keyless reputation sources, the redirect chain, and URL-level impersonation signals. Every finding carries the evidence it was based on, and checks that could not run are reported as unavailable and excluded from the score instead of being counted against the site.
+
+## Features
+
+- Scan a website and read the evidence behind its score
+- Paste a text or email and scan every link in it (up to five)
+- Compare two websites side by side
+- Share a report with a link that works for 30 days
+- Ask the assistant about a scan, or tell it to rescan, compare or share
 
 ## Run
 
@@ -45,6 +55,10 @@ The decorative globe uses Natural Earth land geometry distributed by World Atlas
 | `reputation.py` | RDAP domain age, Cloudflare, Quad9, Spamhaus DBL, SURBL |
 | `narrator.py` | Deterministic chat answers over the last scan |
 | `app.py` | FastAPI endpoints and static hosting |
+| `analyst.py` | Groq-written chat answers grounded in the scan report |
+| `actions.py`, `links.py`, `compare.py`, `share.py` | Chat actions, message link check, comparison, shareable reports |
+| `persistence.py` | Optional Upstash Redis storage and per-visitor usage limits |
+| `pages.py` | About, privacy, terms and contact pages |
 | `frontend/` | React and TypeScript dashboard (Vite), built into `static/dist` |
 | `tests/` | pytest suite for safety, scoring, crawling, narration and the API |
 

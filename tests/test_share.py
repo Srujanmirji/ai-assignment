@@ -57,3 +57,16 @@ async def test_unreadable_stored_data_is_treated_as_missing():
     redis = FakeRedis()
     redis.data["share:abc"] = "{not json"
     assert await ShareStore(redis).get("abc") is None
+
+
+async def test_ids_only_use_url_safe_characters():
+    import re
+    assert re.fullmatch(r"[A-Za-z0-9_-]+", await ShareStore(None).put({}))
+
+
+async def test_a_redis_miss_falls_back_to_the_local_copy():
+    redis = FakeRedis()
+    store = ShareStore(redis)
+    share_id = await store.put({"domain": "example.com"})
+    redis.data.clear()
+    assert await store.get(share_id) == {"domain": "example.com"}

@@ -61,3 +61,19 @@ test("topIssues names the most serious problems first", () => {
 test("a shared link is the page origin plus the path the server gave", () => {
   equal(shareUrl("/r/abc123", "https://trust-analyzer.vercel.app"), "https://trust-analyzer.vercel.app/r/abc123");
 });
+
+test("sortLinkResults does not reorder the array it is given", () => {
+  const input = [{ url: "a", ok: true, report: { score: 90 } }, { url: "b", ok: true, report: { score: 10 } }];
+  sortLinkResults(input);
+  deepEqual(input.map((r) => r.url), ["a", "b"]);
+});
+
+test("topIssues does not reorder the report's issues", () => {
+  const issues = [{ label: "Terms", severity: "low" }, { label: "TLS", severity: "high" }];
+  topIssues({ issues }, 2);
+  deepEqual(issues.map((i) => i.label), ["Terms", "TLS"]);
+});
+
+test("followUps treats a partial check as a problem worth asking about", () => {
+  ok(followUps({ findings: [{ status: "partial" }] }, []).includes("Which problem matters most?"));
+});
