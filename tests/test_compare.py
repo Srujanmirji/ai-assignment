@@ -56,3 +56,9 @@ def test_chat_reply_quotes_only_the_biggest_differences(report):
     other = variant(report, 40, "F", tls=("fail", 0), https=("fail", 0), **{"header-hsts": ("fail", 0)})
     reply = compare_reply(compare_reports(report, other), report, other, limit=2)
     assert len(reply.splitlines()) == 3
+
+
+def test_checks_missing_from_one_report_are_not_listed(report):
+    other = copy.deepcopy(report)
+    other.findings = [f for f in other.findings if f.id != "tls"]
+    assert "tls" not in [row["id"] for row in compare_reports(report, other)["differences"]]
