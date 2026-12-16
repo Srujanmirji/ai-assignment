@@ -49,3 +49,10 @@ def test_the_second_site_can_win(report):
 def test_a_one_point_gap_is_singular(report):
     summary = compare_reports(report, variant(report, report.score - 1, report.grade))["summary"]
     assert "1 point ahead" in summary
+
+
+def test_chat_reply_quotes_only_the_biggest_differences(report):
+    from compare import compare_reply
+    other = variant(report, 40, "F", tls=("fail", 0), https=("fail", 0), **{"header-hsts": ("fail", 0)})
+    reply = compare_reply(compare_reports(report, other), report, other, limit=2)
+    assert len(reply.splitlines()) == 3
