@@ -1,5 +1,7 @@
 # AI Website Trust Analyzer Chatbot
 
+**Live demo:** https://trust-analyzer.vercel.app
+
 An evidence-first trust scanner for public websites, with a React dashboard and a rule-based assistant. The scanner and default assistant need no API keys.
 
 Enter a domain and it inspects transport and TLS, security headers, crawled policy and contact pages, keyless reputation sources, the redirect chain, and URL-level impersonation signals. Every finding carries the evidence it was based on, and checks that could not run are reported as unavailable and excluded from the score instead of being counted against the site.
